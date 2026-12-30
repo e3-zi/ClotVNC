@@ -1,0 +1,152 @@
+namespace clotvnc
+
+test "parse_query reads deny, viewonly and client count" {
+    let q = parse_query("ans=deny:1,ans=viewonly:0,aro=client_count:2\n")
+    assert q.valid
+    assert q.deny
+    assert !q.viewonly
+    assert q.client_count == 2u64
+
+    let off = parse_query("ans=deny:0,ans=viewonly:1,aro=client_count:0\n")
+    assert off.valid && !off.deny && off.viewonly && off.client_count == 0u64
+
+    let bad = parse_query("")
+    assert !bad.valid && !bad.deny
+}
+
+test "parse_ss_clients keeps established peers and normalizes mapped addresses" {
+    let sample = "ESTAB 0 0 192.168.4.218:5900 192.168.4.134:54321\nTIME-WAIT 0 0 192.168.4.218:5900 10.0.0.5:1234\nSYN-RECV 0 0 [::]:5900 [::ffff:192.168.4.9]:4444\n"
+    let cs = parse_ss_clients(sample)
+    assert cs.len() == 2u64
+    assert cs[0].ip == "192.168.4.134"
+    assert cs[0].port == "54321"
+    assert cs[1].ip == "192.168.4.9"
+    assert cs[1].port == "4444"
+    assert parse_ss_clients("").len() == 0u64
+}
+
+test "parse_service reads flags and expands systemd specifiers" {
+    let text = "[Unit]\nDescription=Share\n\n[Service]\nExecStart=/usr/bin/x11vnc -display :0 -auth %t/gdm/Xauthority -rfbauth %h/.vnc/passwd -rfbport 5900 -forever -shared -listen 0.0.0.0\nRestart=on-failure\n"
+    let cfg = parse_service(text, "/home/u", "/run/user/1000")
+    assert cfg.found
+    assert cfg.display == ":0"
+    assert cfg.auth == "/run/user/1000/gdm/Xauthority"
+    assert cfg.rfbauth == "/home/u/.vnc/passwd"
+    assert cfg.port == "5900"
+    assert cfg.port_ok
+
+    let missing = parse_service("[Service]\nExecStart=/bin/true\n", "/home/u", "/run/user/1000")
+    assert missing.found
+    assert !missing.port_ok
+    assert !parse_service("garbage", "/home/u", "/run/x").found
+}
+
+test "set_port_in_service swaps only the -rfbport value" {
+    let text = "[Service]\nExecStart=/usr/bin/x11vnc -display :0 -rfbport 5900 -forever\nRestart=on-failure\n"
+    let updated = set_port_in_service(text, "5901") ?? ""
+    assert updated.contains("-rfbport 5901")
+    assert !updated.contains("5900")
+    assert updated.contains("Restart=on-failure")
+    assert set_port_in_service("[Service]\nExecStart=/bin/true\n", "5901") is .None
+}
+
+test "parse_port and validate_password enforce bounds" {
+    assert parse_port("5900") == .Some(5900u64)
+    assert parse_port(" 1024 ") == .Some(1024u64)
+    assert parse_port("65535") == .Some(65535u64)
+    assert parse_port("80") is .None
+    assert parse_port("65536") is .None
+    assert parse_port("abc") is .None
+    assert parse_port("") is .None
+
+    assert validate_password("secret").len() == 0u64
+    assert validate_password("12345678").len() == 0u64
+    assert validate_password("12345").len() > 0u64
+    assert validate_password("123456789").len() > 0u64
+    assert validate_password("has space").len() > 0u64
+}
+
+test "is_ip accepts IPv4 and IPv6 and rejects junk" {
+    assert is_ipv4("192.168.4.134")
+    assert !is_ipv4("192.168.4")
+    assert !is_ipv4("192.168.4.999")
+    assert !is_ipv4("192.168.4.x")
+    assert is_ip("::1")
+    assert is_ip("fe80::1")
+    assert is_ip("2001:db8::8a2e:370:7334")
+    assert !is_ip("192.168.4.300")
+    assert !is_ip("hello")
+    assert !is_ip("1.2.3.4; rm -rf /")
+}
+
+test "blocklist round trips and deduplicates" {
+    let list = parse_blocked("# comment\n192.168.4.134\n\n10.0.0.5\n192.168.4.134\n::ffff:10.0.0.5\n")
+    assert list.len() == 2u64
+    assert list[0] == "192.168.4.134"
+    assert list[1] == "10.0.0.5"
+    let text = format_blocked(list)
+    assert text == "192.168.4.134\n10.0.0.5\n"
+    assert format_blocked([]) == ""
+    let kept = remove_blocked(parse_blocked(text), "10.0.0.5")
+    assert kept.len() == 1u64 && kept[0] == "192.168.4.134"
+    assert is_blocked(kept, "192.168.4.134")
+    assert !is_blocked(kept, "10.0.0.5")
+}
+
+test "parse_log aggregates sessions with durations and failed auth" {
+    let sample = "Dec 30 10:44:58 douran x11vnc[855125]: 30/12/2026 10:44:58 Got connection from client 192.168.4.134\nDec 30 10:46:17 douran x11vnc[855125]: 30/12/2026 10:46:17 Client 192.168.4.134 gone\nDec 30 13:00:44 douran x11vnc[5149]: 30/12/2026 13:00:44 Got connection from client 127.0.0.1\nDec 30 13:00:44 douran x11vnc[5149]: 30/12/2026 13:00:44 authProcessClientMessage: authentication failed from 127.0.0.1\nDec 30 13:00:44 douran x11vnc[5149]: 30/12/2026 13:00:44 Client 127.0.0.1 gone\nDec 30 13:05:00 douran x11vnc[5149]: 30/12/2026 13:05:00 Got connection from client 10.0.0.7\n"
+    let events = parse_log(sample)
+    assert events.len() == 6u64
+    assert events[0].kind == .Connect
+    assert events[0].label == "30/12 10:44:58"
+    assert events[0].ip == "192.168.4.134"
+    let sessions = aggregate_sessions(events)
+    assert sessions.len() == 3u64
+    assert sessions[0].ip == "192.168.4.134"
+    assert !sessions[0].open && !sessions[0].auth_failed
+    assert sessions[0].end_epoch - sessions[0].start_epoch == 79i64
+    assert session_status_text(sessions[0]) == "lasted 1m 19s"
+    assert sessions[1].ip == "127.0.0.1"
+    assert !sessions[1].open && sessions[1].auth_failed
+    assert session_status_text(sessions[1]) == "authentication failed"
+    assert sessions[2].ip == "10.0.0.7"
+    assert sessions[2].open
+    assert session_status_text(sessions[2]) == "still connected"
+    assert is_client_active([Client { ip: "10.0.0.7", port: "5000" }], "10.0.0.7")
+    assert !is_client_active([Client { ip: "10.0.0.7", port: "5000" }], "10.0.0.8")
+}
+
+test "format_duration covers seconds, minutes and hours" {
+    assert format_duration(0i64) == "0s"
+    assert format_duration(59i64) == "59s"
+    assert format_duration(60i64) == "1m 0s"
+    assert format_duration(3661i64) == "1h 1m"
+    assert format_duration(-5i64) == "0s"
+}
+
+test "whitelist helpers add, detect and remove peers" {
+    let list: Vec<str> = []
+    list.push("192.168.4.10".clone())
+    list.push("10.0.0.5".clone())
+    assert is_allowed(list, "192.168.4.10")
+    assert !is_allowed(list, "192.168.4.11")
+    let kept = remove_allowed(list, "10.0.0.5")
+    assert kept.len() == 1u64 && kept[0] == "192.168.4.10"
+    assert is_allowed(kept, "192.168.4.10")
+    assert !is_allowed(kept, "10.0.0.5")
+}
+
+test "recorder round trips tab-separated events and dedupes signatures" {
+    let list: Vec<Rec> = []
+    list.push(Rec { time_label: "30/12 13:40:00".clone(), kind: "CONNECT".clone(), ip: "192.168.4.134".clone(), detail: "session opened".clone(), sig: "s|1".clone() })
+    list.push(Rec { time_label: "30/12 13:40:05".clone(), kind: "BLOCK".clone(), ip: "192.168.4.134".clone(), detail: "blacklisted".clone(), sig: "a|1".clone() })
+    let text = format_recorder(list.clone())
+    let back = parse_recorder(text)
+    assert back.len() == 2u64
+    assert back[0].kind == "CONNECT"
+    assert back[0].ip == "192.168.4.134"
+    assert back[1].detail == "blacklisted"
+    assert recorder_has_sig(back, "a|1")
+    assert !recorder_has_sig(back, "missing")
+    assert parse_recorder("bad line\n").len() == 0u64
+}

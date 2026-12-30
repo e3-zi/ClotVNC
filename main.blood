@@ -1,0 +1,1277 @@
+namespace clotvnc
+
+// Registered faces (see main): brand display, UI text, monospace data.
+const F_BRAND: u8 = 16u8
+const F_BRAND_MED: u8 = 17u8
+const F_UI: u8 = 18u8
+const F_MED: u8 = 19u8
+const F_SEMI: u8 = 20u8
+const F_BOLD: u8 = 21u8
+const F_MONO: u8 = 22u8
+const F_MONO_BOLD: u8 = 23u8
+
+@derive(Eq)
+enum Msg {
+    Poll,
+    Refresh,
+    Quit,
+    SelectTab { tab: u64 },
+    Disconnect { ip: str },
+    Block { ip: str },
+    Unblock { ip: str },
+    SetBlockInput { text: str },
+    AddBlock,
+    Allow { ip: str },
+    Revoke { ip: str },
+    SetWhitelistInput { text: str },
+    AddWhitelist,
+    ToggleDeny,
+    ToggleWhitelist,
+    RestartService,
+    SetPortInput { text: str },
+    ApplyPort,
+    SetPassInput { text: str },
+    ApplyPassword,
+    DismissNotice,
+}
+
+struct State {
+    service: str = "unknown"
+    deny: bool = false
+    viewonly: bool = false
+    client_count: u64 = 0u64
+    clients: Vec<Client> = []
+    sessions: Vec<Session> = []
+    blocked: Vec<str> = []
+    whitelist: Vec<str> = []
+    whitelist_mode: bool = false
+    recorder: Vec<Rec> = []
+    open_sessions: Vec<str> = []
+    cfg: ServiceCfg = ServiceCfg {}
+    block_input: str = ""
+    whitelist_input: str = ""
+    port_input: str = ""
+    port_dirty: bool = false
+    pass_input: str = ""
+    tab: u64 = 0u64
+    history_source: str = ""
+    logo: ui.ImageId = ui.ImageId.none()
+    notice: str = ""
+    notice_kind: u8 = 0u8
+}
+
+fn now_label() -> str needs { std.sys.Process } {
+    let r = run_cmd(["date", "+%d/%m %H:%M:%S"], 1_000_000_000u64)
+    let t = r.stdout.trim().clone()
+    if t.len() > 0u64 { t } else { "--/-- --:--:--".clone() }
+}
+
+fn record(mut s: State, sig: str, kind: str, ip: str, detail: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    record_at(mut s, sig, kind, ip, detail, now_label())
+}
+
+fn record_at(mut s: State, sig: str, kind: str, ip: str, detail: str, time_label: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if recorder_has_sig(s.recorder, sig.clone()) { return }
+    s.recorder.push(Rec {
+        time_label: time_label.clone()
+        kind: kind.clone()
+        ip: ip.clone()
+        detail: detail.clone()
+        sig: sig.clone()
+    })
+    if s.recorder.len() > 240u64 {
+        let keep: Vec<Rec> = []
+        let from = s.recorder.len() - 240u64
+        for i in from..s.recorder.len() {
+            keep.push(Rec {
+                time_label: s.recorder[i].time_label.clone()
+                kind: s.recorder[i].kind.clone()
+                ip: s.recorder[i].ip.clone()
+                detail: s.recorder[i].detail.clone()
+                sig: s.recorder[i].sig.clone()
+            })
+        }
+        s.recorder = keep
+    }
+    let _ = save_recorder(s.recorder.clone())
+}
+
+fn record_action(mut s: State, kind: str, ip: str, detail: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let sig = "a|${kind}|${ip}|${s.recorder.len()}"
+    record(mut s, sig, kind, ip, detail)
+}
+
+fn sync_recorder(mut s: State) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let n = s.sessions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ip = s.sessions[i].ip.clone()
+        let start_label = s.sessions[i].start_label.clone()
+        let start_epoch = s.sessions[i].start_epoch
+        let open = s.sessions[i].open
+        let failed = s.sessions[i].auth_failed
+        let base = "s|${ip}|${start_epoch}|${failed}"
+        let okey = "o|${ip}|${start_epoch}"
+        if failed {
+            if !recorder_has_sig(s.recorder, base.clone()) {
+                record_at(mut s, base.clone(), "AUTHFAIL", ip.clone(), "authentication failed".clone(), start_label.clone())
+            }
+        } else if open {
+            if !s.open_sessions.contains(okey.clone()) {
+                s.open_sessions.push(okey.clone())
+            }
+            if !recorder_has_sig(s.recorder, base.clone()) {
+                record_at(mut s, base.clone(), "CONNECT", ip.clone(), "session opened".clone(), start_label.clone())
+            }
+        } else if s.open_sessions.contains(okey.clone()) {
+            let kept = remove_allowed(s.open_sessions, okey)
+            s.open_sessions = kept
+            let gsig = "g|${ip}|${start_epoch}"
+            let dur = s.sessions[i].end_epoch - s.sessions[i].start_epoch
+            let end_label = s.sessions[i].end_label.clone()
+            record_at(mut s, gsig, "GONE", ip.clone(), "session closed // ${format_duration(dur)}", end_label)
+        } else if !recorder_has_sig(s.recorder, base.clone()) {
+            let dur = s.sessions[i].end_epoch - s.sessions[i].start_epoch
+            record_at(mut s, base.clone(), "CONNECT", ip.clone(), "lasted ${format_duration(dur)}", start_label.clone())
+        }
+        i += 1u64
+    }
+    let cn = s.clients.len()
+    let j: u64 = 0u64
+    while j < cn {
+        let ip = s.clients[j].ip.clone()
+        let port = s.clients[j].port.clone()
+        if is_blocked(s.blocked, ip.clone()) {
+            let sig = "x|blocked|${ip}|${port}"
+            if !recorder_has_sig(s.recorder, sig.clone()) {
+                record(mut s, sig, "BLOCKED", ip.clone(), "blacklist enforced // disconnect sent".clone())
+            }
+        } else if s.whitelist_mode && !is_allowed(s.whitelist, ip.clone()) {
+            let sig = "x|wl|${ip}|${port}"
+            if !recorder_has_sig(s.recorder, sig.clone()) {
+                record(mut s, sig, "DENIED", ip.clone(), "not on whitelist // disconnect sent".clone())
+            }
+        }
+        j += 1u64
+    }
+}
+
+fn apply_probe(mut s: State, move p: ProbeResult) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let ProbeResult { service, query, clients, sessions, cfg, history_source } = p
+    s.service = service
+    s.deny = query.deny
+    s.viewonly = query.viewonly
+    s.client_count = query.client_count
+    s.clients = clients
+    s.sessions = sessions
+    s.history_source = history_source
+    if !s.port_dirty {
+        s.port_input = cfg.port.clone()
+    }
+    s.cfg = cfg
+    sync_recorder(mut s)
+}
+
+fn refresh(mut s: State) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let p = probe_all(s.blocked.clone(), s.whitelist.clone(), s.whitelist_mode)
+    apply_probe(mut s, p)
+}
+
+fn init_state() -> State needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let blocked = load_blocked()
+    let whitelist = load_whitelist()
+    let wl_mode = load_whitelist_mode()
+    let recorder = load_recorder()
+    let p = probe_all(blocked.clone(), whitelist.clone(), wl_mode)
+    let s = State {
+        blocked
+        whitelist
+        whitelist_mode: wl_mode
+        recorder
+        tab: load_tab()
+    }
+    apply_probe(mut s, p)
+    s
+}
+
+fn set_notice(mut s: State, kind: u8, text: str) {
+    s.notice_kind = kind
+    s.notice = text.clone()
+}
+
+fn cmd_failure_text(prefix: str, out: CmdOut) -> str {
+    let err = out.stderr.trim()
+    if err.len() > 0u64 { "${prefix}: ${err}" } else { prefix.clone() }
+}
+
+fn block_ip(mut s: State, ip: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let norm = normalize_ip(ip)
+    if norm.len() == 0u64 || !is_ip(norm) {
+        set_notice(mut s, 3u8, "Invalid IP address: ${norm}")
+        return false
+    }
+    if s.blocked.contains(norm.clone()) {
+        set_notice(mut s, 2u8, "${norm} is already blacklisted")
+        return false
+    }
+    s.blocked.push(norm.clone())
+    let saved = save_blocked(s.blocked.clone())
+    let removed_wl = s.whitelist.contains(norm.clone())
+    if removed_wl {
+        let kept = remove_allowed(s.whitelist, norm.clone())
+        s.whitelist = kept
+        let _ = save_whitelist(s.whitelist.clone())
+    }
+    let _ = x11vnc_run(s.cfg, ["-R".clone(), "disconnect:${norm}".clone()], 1_500_000_000u64)
+    record_action(mut s, "BLOCK", norm.clone(), if removed_wl { "blacklisted // removed from whitelist".clone() } else { "blacklisted // disconnect sent".clone() })
+    if saved {
+        set_notice(mut s, 1u8, "Blacklisted ${norm}. Active connections are disconnected automatically.")
+    } else {
+        set_notice(mut s, 2u8, "Blacklisted ${norm} (could not save blacklist to disk).")
+    }
+    true
+}
+
+fn unblock_ip(mut s: State, ip: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let norm = normalize_ip(ip)
+    if !s.blocked.contains(norm.clone()) {
+        set_notice(mut s, 2u8, "${norm} is not blacklisted")
+        return false
+    }
+    let kept = remove_blocked(s.blocked, norm.clone())
+    s.blocked = kept
+    let saved = save_blocked(s.blocked.clone())
+    record_action(mut s, "UNBLOCK", norm.clone(), "removed from blacklist".clone())
+    if saved {
+        set_notice(mut s, 1u8, "Removed ${norm} from blacklist")
+    } else {
+        set_notice(mut s, 2u8, "Removed ${norm} (could not save blacklist to disk).")
+    }
+    true
+}
+
+fn allow_ip(mut s: State, ip: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let norm = normalize_ip(ip)
+    if norm.len() == 0u64 || !is_ip(norm) {
+        set_notice(mut s, 3u8, "Invalid IP address: ${norm}")
+        return false
+    }
+    if s.whitelist.contains(norm.clone()) {
+        set_notice(mut s, 2u8, "${norm} is already whitelisted")
+        return false
+    }
+    s.whitelist.push(norm.clone())
+    let saved = save_whitelist(s.whitelist.clone())
+    let was_blocked = s.blocked.contains(norm.clone())
+    if was_blocked {
+        let kept = remove_blocked(s.blocked, norm.clone())
+        s.blocked = kept
+        let _ = save_blocked(s.blocked.clone())
+    }
+    record_action(mut s, "ALLOW", norm.clone(), if was_blocked { "whitelisted // removed from blacklist".clone() } else { "whitelisted".clone() })
+    if saved {
+        set_notice(mut s, 1u8, "Whitelisted ${norm}. Whitelist mode: ${if s.whitelist_mode { "ON" } else { "OFF" }}.")
+    } else {
+        set_notice(mut s, 2u8, "Whitelisted ${norm} (could not save whitelist to disk).")
+    }
+    true
+}
+
+fn revoke_ip(mut s: State, ip: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let norm = normalize_ip(ip)
+    if !s.whitelist.contains(norm.clone()) {
+        set_notice(mut s, 2u8, "${norm} is not whitelisted")
+        return false
+    }
+    let kept = remove_allowed(s.whitelist, norm.clone())
+    s.whitelist = kept
+    let saved = save_whitelist(s.whitelist.clone())
+    let _ = x11vnc_run(s.cfg, ["-R".clone(), "disconnect:${norm}".clone()], 1_500_000_000u64)
+    record_action(mut s, "REVOKE", norm.clone(), "removed from whitelist // disconnect sent".clone())
+    if saved {
+        set_notice(mut s, 1u8, "Revoked ${norm} from whitelist")
+    } else {
+        set_notice(mut s, 2u8, "Revoked ${norm} (could not save whitelist to disk).")
+    }
+    true
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Poll => refresh(mut s)
+        .Refresh => refresh(mut s)
+        .Quit => cmds.quit()
+        .SelectTab { tab } => {
+            s.tab = tab
+            let _ = save_tab(tab)
+        }
+        .DismissNotice => s.notice = ""
+        .SetBlockInput { text } => s.block_input = text
+        .SetWhitelistInput { text } => s.whitelist_input = text
+        .SetPortInput { text } => {
+            s.port_input = text
+            s.port_dirty = s.port_input.trim() != s.cfg.port
+        }
+        .SetPassInput { text } => s.pass_input = text
+        .Disconnect { ip } => {
+            let norm = normalize_ip(ip)
+            let r = x11vnc_run(s.cfg, ["-R".clone(), "disconnect:${norm}".clone()], 1_500_000_000u64)
+            if r.ok {
+                record_action(mut s, "DISCONNECT", norm.clone(), "manual disconnect sent".clone())
+                set_notice(mut s, 1u8, "Disconnect sent for ${norm}")
+            } else {
+                set_notice(mut s, 3u8, cmd_failure_text("Disconnect failed", r))
+            }
+            cmds.after(std.time.millis(600i64), .Poll)
+        }
+        .Block { ip } => {
+            let _ = block_ip(mut s, ip)
+            cmds.after(std.time.millis(700i64), .Poll)
+        }
+        .Unblock { ip } => {
+            let _ = unblock_ip(mut s, ip)
+        }
+        .Allow { ip } => {
+            let _ = allow_ip(mut s, ip)
+            cmds.after(std.time.millis(600i64), .Poll)
+        }
+        .Revoke { ip } => {
+            let _ = revoke_ip(mut s, ip)
+            cmds.after(std.time.millis(600i64), .Poll)
+        }
+        .AddBlock => {
+            let raw = s.block_input.trim().clone()
+            if raw.len() == 0u64 {
+                set_notice(mut s, 3u8, "Enter an IP address to blacklist")
+            } else if block_ip(mut s, raw) {
+                s.block_input = ""
+                cmds.after(std.time.millis(700i64), .Poll)
+            }
+        }
+        .AddWhitelist => {
+            let raw = s.whitelist_input.trim().clone()
+            if raw.len() == 0u64 {
+                set_notice(mut s, 3u8, "Enter an IP address to whitelist")
+            } else if allow_ip(mut s, raw) {
+                s.whitelist_input = ""
+                cmds.after(std.time.millis(500i64), .Poll)
+            }
+        }
+        .ToggleDeny => {
+            let target = !s.deny
+            let cmd = if target { "deny" } else { "nodeny" }
+            let r = x11vnc_run(s.cfg, ["-R".clone(), cmd.clone()], 1_500_000_000u64)
+            if r.ok {
+                s.deny = target
+                if target {
+                    record_action(mut s, "DENY ON", "-".clone(), "x11vnc denying new connections".clone())
+                    set_notice(mut s, 2u8, "New connections are now denied")
+                } else {
+                    record_action(mut s, "DENY OFF", "-".clone(), "x11vnc accepting new connections".clone())
+                    set_notice(mut s, 1u8, "New connections are allowed again")
+                }
+            } else {
+                set_notice(mut s, 3u8, cmd_failure_text("Could not change deny setting", r))
+            }
+            cmds.after(std.time.millis(500i64), .Poll)
+        }
+        .ToggleWhitelist => {
+            let target = !s.whitelist_mode
+            let saved = save_whitelist_mode(target)
+            s.whitelist_mode = target
+            if target {
+                record_action(mut s, "WL ON", "-".clone(), "only whitelisted peers may stay".clone())
+                set_notice(mut s, 2u8, "Whitelist mode ON: unlisted live peers are disconnected on every poll")
+            } else {
+                record_action(mut s, "WL OFF", "-".clone(), "whitelist enforcement off".clone())
+                set_notice(mut s, 1u8, "Whitelist mode OFF: non-blacklisted peers are accepted")
+            }
+            if !saved {
+                set_notice(mut s, 2u8, "Whitelist mode changed (could not save to disk)")
+            }
+            refresh(mut s)
+            cmds.after(std.time.millis(700i64), .Poll)
+        }
+        .ApplyPort => {
+            let raw = s.port_input.trim().clone()
+            match parse_port(raw) {
+                .None => set_notice(mut s, 3u8, "Port must be a whole number between 1024 and 65535"),
+                .Some(p) => {
+                    let new_port = "${p}"
+                    if new_port == s.cfg.port {
+                        s.port_dirty = false
+                        set_notice(mut s, 2u8, "Port is already ${new_port}")
+                    } else {
+                        let r = svc_apply_port(new_port.clone(), s.cfg.system)
+                        if r.ok {
+                            s.port_dirty = false
+                            record_action(mut s, "PORT", "-".clone(), "port -> ${new_port} // service restarted".clone())
+                            set_notice(mut s, 1u8, "Port changed to ${new_port}. x11vnc restarted.")
+                        } else {
+                            set_notice(mut s, 3u8, cmd_failure_text("Port change failed", r))
+                        }
+                        refresh(mut s)
+                        cmds.after(std.time.millis(800i64), .Poll)
+                    }
+                }
+            }
+        }
+        .ApplyPassword => {
+            let pass = s.pass_input.clone()
+            let err = validate_password(pass)
+            if err.len() > 0u64 {
+                set_notice(mut s, 3u8, err)
+            } else {
+                let r = svc_set_password(pass, s.cfg.rfbauth.clone(), s.cfg.system)
+                if r.ok {
+                    s.pass_input = ""
+                    record_action(mut s, "PASS", "-".clone(), "password rotated // service restarted".clone())
+                    set_notice(mut s, 1u8, "Password changed. x11vnc restarted.")
+                } else {
+                    set_notice(mut s, 3u8, cmd_failure_text("Password change failed", r))
+                }
+                refresh(mut s)
+                cmds.after(std.time.millis(800i64), .Poll)
+            }
+        }
+        .RestartService => {
+            let r = svc_restart(s.cfg.system)
+            if r.ok {
+                record_action(mut s, "RESTART", "-".clone(), "x11vnc.service restarted".clone())
+                set_notice(mut s, 1u8, "x11vnc service restarted")
+            } else {
+                set_notice(mut s, 3u8, cmd_failure_text("Restart failed", r))
+            }
+            refresh(mut s)
+            cmds.after(std.time.millis(500i64), .Poll)
+        }
+    }
+}
+
+// ---- drawing ----
+
+fn c_bg() -> ui.Color { ui.Color.srgb(5u8, 5u8, 5u8, 1.0) }
+fn c_panel() -> ui.Color { ui.Color.srgb(13u8, 13u8, 13u8, 1.0) }
+fn c_row() -> ui.Color { ui.Color.srgb(19u8, 19u8, 19u8, 1.0) }
+fn c_line() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.28) }
+fn c_white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+fn c_black() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+fn c_red() -> ui.Color { ui.Color.srgb(230u8, 18u8, 30u8, 1.0) }
+fn c_ink() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.68) }
+fn c_dim() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.42) }
+
+// Vector logo: red plate, white orbit arc, black counter-arc, sharp V, black iris.
+fn paint_logo(mut c: ui.canvas.Ctx) {
+    let center = ui.canvas.Pt.new(30.0, 30.0)
+    let arc_a = ui.canvas.StrokeStyle {
+        width: 2.8
+        ink: c_white()
+        caps: ui.CAP_ROUND
+        drift: ui.canvas.Drift.Spin { rad_per_s: 0.9 }
+    }
+    c.arc(center, 26.0, -2.2, 0.35, arc_a)
+    let arc_b = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: c_black()
+        caps: ui.CAP_ROUND
+        drift: ui.canvas.Drift.Spin { rad_per_s: -0.55 }
+    }
+    c.arc(center, 26.0, 0.85, 2.65, arc_b)
+    let v_st = ui.canvas.StrokeStyle { width: 5.2, ink: c_white(), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(14.0, 15.0), ui.canvas.Pt.new(30.0, 44.0), v_st)
+    c.line(ui.canvas.Pt.new(46.0, 15.0), ui.canvas.Pt.new(30.0, 44.0), v_st)
+    let ring_st = ui.canvas.StrokeStyle { width: 2.6, ink: c_black(), caps: ui.CAP_ROUND }
+    c.arc(center, 8.0, 0.0, 6.283185, ring_st)
+    c.tri_solid(ui.canvas.Pt.new(24.6, 25.4), ui.canvas.Pt.new(35.4, 25.4), ui.canvas.Pt.new(30.0, 34.0), c_black(), 0u32)
+}
+
+// Activity scope: grid + one bar per recorded event + travelling red sweep.
+fn paint_scope(mut c: ui.canvas.Ctx, recs: Vec<Rec>) {
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.20) }
+    let g: u64 = 0u64
+    while g < 29u64 {
+        let gx = g.to_f32() * 30.0
+        c.line(ui.canvas.Pt.new(gx, 4.0), ui.canvas.Pt.new(gx, 47.0), grid)
+        g += 1u64
+    }
+    c.line(ui.canvas.Pt.new(0.0, 48.0), ui.canvas.Pt.new(840.0, 48.0), ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.75) })
+    let total = recs.len()
+    let show: u64 = if total > 62u64 { 62u64 } else { total }
+    let i: u64 = 0u64
+    while i < show {
+        let kind = recs[total - show + i].kind.clone()
+        let threat = kind == "AUTHFAIL" || kind == "BLOCKED" || kind == "DENIED" || kind == "DISCONNECT" || kind == "BLOCK" || kind == "REVOKE"
+        let action = kind == "ALLOW" || kind == "UNBLOCK" || kind == "DENY ON" || kind == "WL ON"
+        let h: f32 = if threat { 38.0 } else if action { 31.0 } else if kind == "CONNECT" { 24.0 } else if kind == "GONE" { 11.0 } else { 18.0 }
+        let col = if threat || action { c_red() } else { c_white() }
+        let x = 12.0 + i.to_f32() * 13.2
+        c.line(ui.canvas.Pt.new(x, 46.0), ui.canvas.Pt.new(x, 46.0 - h), ui.canvas.StrokeStyle { width: 6.0, ink: col })
+        i += 1u64
+    }
+    let sweep = ui.canvas.StrokeStyle {
+        width: 3.0
+        ink: c_red()
+        s0: 0.0
+        s1: 0.08
+        tail_feather_px: 46.0
+        caps: ui.CAP_ROUND
+        drift: ui.canvas.Drift.Slide { period_ns: 2000000000u64 }
+    }
+    c.line(ui.canvas.Pt.new(0.0, 50.0), ui.canvas.Pt.new(840.0, 50.0), sweep)
+}
+
+fn chip(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color, border: ui.Color) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 2.0
+        border: .Some(border)
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 }
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO_BOLD), color: .Some(fg) })
+    v.row(key, ui.Box { style: box_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+fn nbtn(mut v: ui.View<Msg>, key: str, label: str, danger: bool, primary: bool, move msg: Msg) {
+    let bg = if danger { c_red() } else if primary { c_white() } else { ui.Color.srgb(12u8, 12u8, 12u8, 1.0) }
+    let fg = if danger { c_white() } else if primary { c_black() } else { c_white() }
+    let hover = if danger {
+        ui.Color.srgb(176u8, 10u8, 20u8, 1.0)
+    } else if primary {
+        ui.Color.srgb(222u8, 222u8, 222u8, 1.0)
+    } else {
+        ui.Color.srgb(42u8, 42u8, 42u8, 1.0)
+    }
+    let pressed = if danger {
+        ui.Color.srgb(120u8, 6u8, 14u8, 1.0)
+    } else if primary {
+        ui.Color.srgb(196u8, 196u8, 196u8, 1.0)
+    } else {
+        ui.Color.srgb(70u8, 70u8, 70u8, 1.0)
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, F_MONO_BOLD)
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        color: .Some(fg)
+        border_w: 2.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+fn card_st(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_panel())
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets.all(14.0)
+    })
+}
+
+fn row_st(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_row())
+        border_w: 2.0
+        border: .Some(c_line())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 8.0, bottom: 7.0 }
+    })
+}
+
+fn field_st(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_white())
+        border_w: 2.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(c_black())
+    })
+}
+
+fn empty_st(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.04))
+        border_w: 2.0
+        border: .Some(c_line())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets.xy(12.0, 12.0)
+    })
+}
+
+fn section_head(mut v: ui.View<Msg>, idx: str, title: str, tag: str, tag_fg: ui.Color, tag_bg: ui.Color) {
+    let idx_st = v.style(ui.Style { font: ui.Font.sized(11.5, F_MONO_BOLD), color: .Some(c_white()) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(16.0, F_BOLD), color: .Some(c_ink()) })
+    let idx_box = v.style(ui.Style {
+        bg: .Some(c_red())
+        border_w: 2.0
+        border: .Some(c_white())
+        corners: .Sharp
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0 }
+    })
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+        v.row("idx", ui.Box { style: idx_box, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("t", idx, idx_st)
+        }
+        v.text("title", title, head_st)
+        v.space()
+        if tag.len() > 0u64 {
+            chip(mut v, "tag", tag, tag_fg, tag_bg, c_white())
+        }
+    }
+}
+
+fn svc_color(svc: str) -> ui.Color {
+    if svc == "active" { return c_white() }
+    c_red()
+}
+
+// Custom tab glyphs: pulse, clock, shield-check, sliders.
+fn paint_tab_icon(mut c: ui.canvas.Ctx, tab: u64, active: bool) {
+    let ink = if active { c_red() } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.74) }
+    let accent = if active { c_white() } else { c_red() }
+    let st = ui.canvas.StrokeStyle { width: 2.6, ink, caps: ui.CAP_ROUND }
+    if tab == 0u64 {
+        c.line(ui.canvas.Pt.new(2.0, 19.0), ui.canvas.Pt.new(9.0, 19.0), st)
+        c.line(ui.canvas.Pt.new(9.0, 19.0), ui.canvas.Pt.new(13.0, 8.0), st)
+        c.line(ui.canvas.Pt.new(13.0, 8.0), ui.canvas.Pt.new(19.0, 29.0), st)
+        c.line(ui.canvas.Pt.new(19.0, 29.0), ui.canvas.Pt.new(24.0, 14.0), st)
+        c.line(ui.canvas.Pt.new(24.0, 14.0), ui.canvas.Pt.new(27.0, 19.0), st)
+        c.line(ui.canvas.Pt.new(27.0, 19.0), ui.canvas.Pt.new(35.0, 19.0), st)
+        let dot = ui.canvas.StrokeStyle { width: 4.0, ink: accent, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(3.0, 8.0), ui.canvas.Pt.new(8.0, 8.0), dot)
+    } else if tab == 1u64 {
+        let ctr = ui.canvas.Pt.new(18.0, 18.0)
+        c.arc(ctr, 13.0, 0.0, 6.283185, st)
+        let hand = ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }
+        c.line(ctr, ui.canvas.Pt.new(18.0, 10.0), hand)
+        c.line(ctr, ui.canvas.Pt.new(25.0, 20.5), hand)
+    } else if tab == 2u64 {
+        let top = ui.canvas.Pt.new(18.0, 3.0)
+        let rt = ui.canvas.Pt.new(29.0, 8.0)
+        let rb = ui.canvas.Pt.new(29.0, 19.0)
+        let bt = ui.canvas.Pt.new(18.0, 32.0)
+        let lb = ui.canvas.Pt.new(7.0, 19.0)
+        let lt = ui.canvas.Pt.new(7.0, 8.0)
+        c.line(top, rt, st)
+        c.line(rt, rb, st)
+        c.line(rb, bt, st)
+        c.line(bt, lb, st)
+        c.line(lb, lt, st)
+        c.line(lt, top, st)
+        let chk = ui.canvas.StrokeStyle { width: 3.0, ink: accent, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(12.0, 17.5), ui.canvas.Pt.new(16.4, 22.0), chk)
+        c.line(ui.canvas.Pt.new(16.4, 22.0), ui.canvas.Pt.new(24.5, 12.8), chk)
+    } else {
+        let rail = ui.canvas.StrokeStyle { width: 2.2, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(4.0, 9.0), ui.canvas.Pt.new(32.0, 9.0), rail)
+        c.line(ui.canvas.Pt.new(4.0, 18.0), ui.canvas.Pt.new(32.0, 18.0), rail)
+        c.line(ui.canvas.Pt.new(4.0, 27.0), ui.canvas.Pt.new(32.0, 27.0), rail)
+        let knob = ui.canvas.StrokeStyle { width: 5.5, ink: accent, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(24.0, 5.0), ui.canvas.Pt.new(24.0, 13.0), knob)
+        c.line(ui.canvas.Pt.new(11.0, 14.0), ui.canvas.Pt.new(11.0, 22.0), knob)
+        c.line(ui.canvas.Pt.new(21.0, 23.0), ui.canvas.Pt.new(21.0, 31.0), knob)
+    }
+}
+
+fn tab_btn(mut v: ui.View<Msg>, key: str, label: str, tab: u64, active: bool) {
+    let id = v.scope_id().child(key)
+    let bg = if active { ui.Color.srgb(28u8, 28u8, 28u8, 1.0) } else { c_black() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.srgb(36u8, 36u8, 36u8, 1.0))
+        pressed_bg: .Some(ui.Color.srgb(58u8, 58u8, 58u8, 1.0))
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 8.0 }
+        focus_for: id
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, F_MONO_BOLD)
+        color: .Some(if active { c_white() } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.62) })
+    })
+    let ind_st = v.style(ui.Style { bg: .Some(if active { c_red() } else { ui.Color.clear() }), corners: .Sharp })
+    v.col(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        v.on_click(.SelectTab { tab })
+        v.canvas("ico", ui.Size { w: 38.0, h: 36.0 }) { mut c, _ =>
+            paint_tab_icon(mut c, tab, active)
+        }
+        v.text("lbl", label, lbl_st)
+        v.rect("ind", ui.Box { w: .Fixed { pt: 76.0 }, h: .Fixed { pt: 4.0 }, style: ind_st })
+    }
+}
+
+fn draw_tabs(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(c_black())
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    })
+    v.row("tabbar", ui.Box { style: bar, w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        tab_btn(mut v, "tab_mon", "MONITORING", 0u64, s.tab == 0u64)
+        tab_btn(mut v, "tab_hist", "HISTORY", 1u64, s.tab == 1u64)
+        tab_btn(mut v, "tab_acl", "ACL", 2u64, s.tab == 2u64)
+        tab_btn(mut v, "tab_set", "SETTINGS", 3u64, s.tab == 3u64)
+    }
+}
+
+fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(c_black())
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(30.0, F_BRAND), color: .Some(c_white()) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_MONO_BOLD), color: .Some(c_red()) })
+    let logo_st = v.style(ui.Style {
+        bg: .Some(c_red())
+        border_w: 2.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+    })
+    let svc = svc_color(s.service)
+    let svc_fg = if s.service == "active" { c_black() } else { c_white() }
+    v.row("header", ui.Box { style: bar, w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+        v.col("logo_wrap", ui.Box { style: logo_st, w: .Fixed { pt: 66.0 }, h: .Fixed { pt: 66.0 }, align: .Center, justify: .Center }) { mut v =>
+            if s.logo.is_none() {
+                v.canvas("logo", ui.Size { w: 60.0, h: 60.0 }) { mut c, _ =>
+                    paint_logo(mut c)
+                }
+            } else {
+                v.image("logo", ui.Size { w: 48.0, h: 60.0 }, s.logo)
+            }
+        }
+        v.col("titles", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("word_row", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", "CLOTVNC", title_st)
+                chip(mut v, "ver", "v0.4 // DARK", c_white(), c_red(), c_white())
+            }
+            v.text("sub", "X11VNC ACCESS SENTINEL :: ALWAYS BLACK // RED // WHITE", sub_st)
+        }
+        v.space()
+        chip(mut v, "svc", "SVC // ${s.service}", svc_fg, svc, c_white())
+        chip(mut v, "listen", "PORT // ${s.cfg.port}", c_white(), c_black(), c_white())
+        let live_bg = if s.clients.len() > 0u64 { c_red() } else { c_black() }
+        chip(mut v, "clients", "${s.clients.len()} LIVE", c_white(), live_bg, c_white())
+        if s.deny {
+            chip(mut v, "deny", "DENY: ON", c_white(), c_red(), c_white())
+        }
+        if s.whitelist_mode {
+            chip(mut v, "wl", "WL MODE", c_black(), c_white(), c_white())
+        }
+        if s.viewonly {
+            chip(mut v, "viewonly", "VIEW ONLY", c_black(), c_white(), c_white())
+        }
+        nbtn(mut v, "refresh", "REFRESH", false, false, .Refresh)
+    }
+}
+
+fn draw_scope(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(c_black())
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0 }
+    })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(13.0, F_MONO_BOLD), color: .Some(c_white()) })
+    let rec_st = v.style(ui.Style { font: ui.Font.sized(9.5, F_MONO_BOLD), color: .Some(c_red()) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.7)) })
+    let recs = s.recorder.clone()
+    v.row("scope_row", ui.Box { style: bar, w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+        v.col("scope_label", ui.Box { w: .Fixed { pt: 168.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("a", "SCOPE // REC", lbl_st)
+            v.text("b", "RECORDING ${s.recorder.len()} EVENTS", rec_st)
+        }
+        v.canvas("scope", ui.Size { w: 840.0, h: 52.0 }) { mut c, _ =>
+            paint_scope(mut c, recs)
+        }
+        v.space()
+        v.col("scope_meta", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .End }) { mut v =>
+            chip(mut v, "rec", "● REC", c_white(), c_red(), c_white())
+            v.text("a", "POLL 2.0s // TCP/${s.cfg.port}", meta_st)
+            v.text("b", "LIVE ${s.clients.len()} // ${if s.deny { "LOCKDOWN" } else { "OPEN" }}", meta_st)
+        }
+    }
+}
+
+fn draw_notice(s: State, mut v: ui.View<Msg>) {
+    let is_err = s.notice_kind == 3u8
+    let is_ok = s.notice_kind == 1u8
+    let bg = if is_err { c_red() } else if is_ok { c_white() } else { c_row() }
+    let fg = if is_ok { c_black() } else { c_white() }
+    let tag = match s.notice_kind {
+        1u8 => "OK"
+        2u8 => "NOTE"
+        3u8 => "ERROR"
+        _ => "INFO"
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 }
+    })
+    let msg_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_MONO_BOLD), color: .Some(fg) })
+    v.row("notice_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.row("notice_box", ui.Box { style: box_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            if is_err {
+                chip(mut v, "tag", tag, c_white(), c_black(), c_white())
+            } else if is_ok {
+                chip(mut v, "tag", tag, c_white(), c_black(), c_white())
+            } else {
+                chip(mut v, "tag", tag, c_white(), c_red(), c_white())
+            }
+            v.text("msg", s.notice, msg_st)
+        }
+        nbtn(mut v, "dismiss", "DISMISS", false, false, .DismissNotice)
+    }
+}
+
+fn draw_active(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_UI), color: .Some(c_muted()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_dim()) })
+    let ip_st = v.style(ui.Style { font: ui.Font.sized(14.0, F_MONO_BOLD), color: .Some(c_ink()) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, F_MONO), color: .Some(c_muted()) })
+    let empty_style = empty_st(mut v)
+    let dot_live = v.style(ui.Style { bg: .Some(c_white()), corners: .Sharp })
+    let dot_bad = v.style(ui.Style { bg: .Some(c_red()), corners: .Sharp })
+    let n = s.clients.len()
+    v.col("card_active", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        section_head(mut v, "[01]", "ACTIVE CONNECTIONS", "${n} LIVE", c_white(), if n > 0u64 { c_red() } else { c_black() })
+        if n == 0u64 {
+            v.col("empty", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: empty_style }) { mut v =>
+                v.text("a", "> NO ACTIVE VNC CONNECTIONS", v.style(ui.Style { font: ui.Font.sized(12.0, F_MONO_BOLD), color: .Some(c_ink()) }))
+                v.text("b", "Listener armed on TCP/${s.cfg.port}. Scope still records every connection event.", muted_st)
+            }
+        } else {
+            for i in 0..n {
+                let ip = s.clients[i].ip.clone()
+                let blocked_now = is_blocked(s.blocked, ip.clone())
+                let allowed_now = is_allowed(s.whitelist, ip.clone())
+                let unlisted = s.whitelist_mode && !allowed_now
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: if blocked_now || unlisted { dot_bad } else { dot_live } })
+                    v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                            v.text("ip", ip, ip_st)
+                            if blocked_now {
+                                chip(mut v, "tag", "BLACKLISTED", c_white(), c_red(), c_white())
+                            } else if unlisted {
+                                chip(mut v, "tag", "UNLISTED", c_white(), c_red(), c_white())
+                            } else if allowed_now {
+                                chip(mut v, "tag", "WHITELISTED", c_white(), c_black(), c_white())
+                            } else {
+                                chip(mut v, "tag", "LIVE", c_black(), c_white(), c_white())
+                            }
+                        }
+                        v.text("port", "peer :${s.clients[i].port} // click DROP to kill session", meta_st)
+                    }
+                    nbtn(mut v, "disconnect", "DROP", false, false, .Disconnect { ip: ip.clone() })
+                    if blocked_now {
+                        nbtn(mut v, "unblock", "UNBLOCK", false, false, .Unblock { ip: ip.clone() })
+                    } else {
+                        nbtn(mut v, "block", "BLOCK", true, false, .Block { ip: ip.clone() })
+                    }
+                    if allowed_now {
+                        nbtn(mut v, "revoke", "REVOKE", false, false, .Revoke { ip: ip.clone() })
+                    } else {
+                        nbtn(mut v, "allow", "ALLOW", false, true, .Allow { ip: ip.clone() })
+                    }
+                }
+            }
+        }
+        v.text("hint", "Every peer is checked each poll: blacklist always disconnects; whitelist mode also disconnects unlisted peers.", hint_st)
+    }
+}
+
+fn draw_recorder(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let time_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_muted()) })
+    let ip_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_MONO_BOLD), color: .Some(c_ink()) })
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_MONO), color: .Some(c_muted()) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_UI), color: .Some(c_muted()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_dim()) })
+    let empty_style = empty_st(mut v)
+    let total = s.recorder.len()
+    let limit: u64 = if total > 9u64 { 9u64 } else { total }
+    v.col("card_recorder", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        section_head(mut v, "[02]", "MONITOR RECORDER", "${total} RECORDED", c_white(), c_black())
+        v.text("hint", "Live connect / auth-fail / gone events plus every block, allow, revoke, deny and config action. Persisted at ~/.config/clotvnc/events.log.", hint_st)
+        if total == 0u64 {
+            v.col("empty", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: empty_style }) { mut v =>
+                v.text("a", "> RECORDER ARMED // WAITING FOR FIRST EVENT", v.style(ui.Style { font: ui.Font.sized(12.0, F_MONO_BOLD), color: .Some(c_ink()) }))
+                v.text("b", "The next VNC connection will appear here and be written to disk.", muted_st)
+            }
+        } else {
+            for k in 0..limit {
+                let idx = total - 1u64 - k
+                let kind = s.recorder[idx].kind.clone()
+                let threat = kind == "AUTHFAIL" || kind == "BLOCKED" || kind == "DENIED" || kind == "DISCONNECT" || kind == "BLOCK" || kind == "REVOKE"
+                let action = kind == "ALLOW" || kind == "UNBLOCK" || kind == "DENY ON" || kind == "WL ON" || kind == "PORT" || kind == "PASS" || kind == "RESTART"
+                let tag_bg = if threat || action { c_red() } else if kind == "CONNECT" { c_black() } else { c_white() }
+                let tag_fg = if threat || action || kind == "CONNECT" { c_white() } else { c_black() }
+                v.row_ix(k, ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: rstyle }) { mut v =>
+                    v.text("time", s.recorder[idx].time_label, time_st)
+                    chip(mut v, "kind", kind, tag_fg, tag_bg, c_white())
+                    v.text("ip", s.recorder[idx].ip, ip_st)
+                    v.text("detail", s.recorder[idx].detail, detail_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_history(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_UI), color: .Some(c_muted()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_dim()) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, F_MONO), color: .Some(c_muted()) })
+    let ip_st = v.style(ui.Style { font: ui.Font.sized(13.5, F_MONO_BOLD), color: .Some(c_ink()) })
+    let dot_done = v.style(ui.Style { bg: .Some(c_muted()), corners: .Sharp })
+    let dot_live = v.style(ui.Style { bg: .Some(c_white()), corners: .Sharp })
+    let dot_bad = v.style(ui.Style { bg: .Some(c_red()), corners: .Sharp })
+    let total = s.sessions.len()
+    let limit: u64 = if total > 10u64 { 10u64 } else { total }
+    v.col("card_history", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        section_head(mut v, "[03]", "CONNECTION HISTORY", "${total} SESSIONS", c_black(), c_white())
+        if total == 0u64 {
+            v.text("empty", "> No connection events found in ${s.history_source}.", muted_st)
+        } else {
+            for k in 0..limit {
+                let idx = total - 1u64 - k
+                let ip = s.sessions[idx].ip.clone()
+                let active_now = is_client_active(s.clients.clone(), ip.clone())
+                let blocked_now = is_blocked(s.blocked, ip.clone())
+                let allowed_now = is_allowed(s.whitelist, ip.clone())
+                v.row_ix(k, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+                    v.rect("dot", ui.Box {
+                        w: .Fixed { pt: 11.0 }
+                        h: .Fixed { pt: 11.0 }
+                        style: if s.sessions[idx].auth_failed { dot_bad } else if active_now { dot_live } else { dot_done }
+                    })
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                            v.text("ip", ip, ip_st)
+                            if s.sessions[idx].auth_failed {
+                                chip(mut v, "tag", "AUTH FAILED", c_white(), c_red(), c_white())
+                            } else if active_now {
+                                chip(mut v, "tag", "LIVE", c_black(), c_white(), c_white())
+                            } else if s.sessions[idx].open {
+                                chip(mut v, "tag", "NO CLOSE LOG", c_white(), c_black(), c_white())
+                            }
+                            if blocked_now {
+                                chip(mut v, "tag2", "BLACKLISTED", c_white(), c_red(), c_white())
+                            } else if allowed_now {
+                                chip(mut v, "tag3", "WHITELISTED", c_white(), c_black(), c_white())
+                            }
+                        }
+                        v.text("meta", "${s.sessions[idx].start_label} // ${s.sessions[idx].end_label} // ${session_status_text(s.sessions[idx].clone())}", meta_st)
+                    }
+                    if active_now {
+                        nbtn(mut v, "disconnect", "DROP", false, false, .Disconnect { ip: ip.clone() })
+                    }
+                    if blocked_now {
+                        nbtn(mut v, "unblock", "UNBLOCK", false, false, .Unblock { ip: ip.clone() })
+                    } else {
+                        nbtn(mut v, "block", "BLOCK", true, false, .Block { ip: ip.clone() })
+                    }
+                    if allowed_now {
+                        nbtn(mut v, "revoke", "REVOKE", false, false, .Revoke { ip: ip.clone() })
+                    } else {
+                        nbtn(mut v, "allow", "ALLOW", false, true, .Allow { ip: ip.clone() })
+                    }
+                }
+            }
+        }
+        v.text("hint", "Source: ${s.history_source} // newest first // buttons act on that peer immediately.", hint_st)
+    }
+}
+
+fn draw_blocked(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_UI), color: .Some(c_muted()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    let ip_st = v.style(ui.Style { font: ui.Font.sized(13.0, F_MONO_BOLD), color: .Some(c_ink()) })
+    let num_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_muted()) })
+    let fst = field_st(mut v)
+    let field_font = ui.Font.sized(13.0, F_MONO)
+    let n = s.blocked.len()
+    v.col("card_blocked", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[04]", "BLACKLIST", "${n} BLOCKED", c_white(), if n > 0u64 { c_red() } else { c_black() })
+        v.text("hint", "Always enforced. Blocked peers are disconnected on every poll and saved to ~/.config/clotvnc/blocked.txt.", hint_st)
+        v.row("add", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("block_input", "192.168.1.50", s.block_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(field_font), style: fst }, |move text| .SetBlockInput { text: move text })
+            v.on_key(.Enter, ui.Mods {}, .AddBlock)
+            nbtn(mut v, "add_btn", "BLOCK", true, false, .AddBlock)
+        }
+        if n == 0u64 {
+            v.text("empty", "> Blacklist empty. Nothing is auto-disconnected.", muted_st)
+        } else {
+            for i in 0..n {
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+                    v.text("hash", "#${i + 1u64}", num_st)
+                    v.text("ip", s.blocked[i], ip_st)
+                    v.space()
+                    nbtn(mut v, "unblock", "UNBLOCK", false, false, .Unblock { ip: s.blocked[i].clone() })
+                }
+            }
+        }
+    }
+}
+
+fn draw_whitelist(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_UI), color: .Some(c_muted()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    let ip_st = v.style(ui.Style { font: ui.Font.sized(13.0, F_MONO_BOLD), color: .Some(c_ink()) })
+    let num_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(c_muted()) })
+    let fst = field_st(mut v)
+    let field_font = ui.Font.sized(13.0, F_MONO)
+    let n = s.whitelist.len()
+    v.col("card_whitelist", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[05]", "WHITELIST", "${n} ALLOWED", c_black(), c_white())
+        v.text("hint", "With whitelist mode ON, live peers not on this list are disconnected every poll. Saved to ~/.config/clotvnc/whitelist.txt.", hint_st)
+        v.row("add", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("wl_input", "192.168.1.10", s.whitelist_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(field_font), style: fst }, |move text| .SetWhitelistInput { text: move text })
+            v.on_key(.Enter, ui.Mods {}, .AddWhitelist)
+            nbtn(mut v, "add_wl", "ALLOW", false, true, .AddWhitelist)
+        }
+        if n == 0u64 {
+            v.text("empty", "> Whitelist empty. Mode ON would deny every peer.", muted_st)
+        } else {
+            for i in 0..n {
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+                    v.text("hash", "#${i + 1u64}", num_st)
+                    v.text("ip", s.whitelist[i], ip_st)
+                    v.space()
+                    nbtn(mut v, "revoke", "REVOKE", false, false, .Revoke { ip: s.whitelist[i].clone() })
+                }
+            }
+        }
+    }
+}
+
+fn draw_access(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let rstyle = row_st(mut v)
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, F_MONO_BOLD), color: .Some(c_ink()) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    v.col("card_access", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[06]", "ACCESS CONTROL", if s.deny { "QUARANTINE" } else { "ACCEPTING" }, c_white(), if s.deny { c_red() } else { c_black() })
+        v.row("deny_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("a", "DENY NEW CONNECTIONS", label_st)
+                v.text("b", "x11vnc refuses new clients. Existing sessions stay until dropped.", hint_st)
+            }
+            chip(mut v, "st", if s.deny { "ARMED" } else { "OFF" }, c_white(), if s.deny { c_red() } else { c_black() }, c_white())
+            if s.deny {
+                nbtn(mut v, "toggle_deny", "RELEASE", false, false, .ToggleDeny)
+            } else {
+                nbtn(mut v, "toggle_deny", "ARM DENY", true, false, .ToggleDeny)
+            }
+        }
+        v.row("wl_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: rstyle }) { mut v =>
+            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("a", "WHITELIST MODE", label_st)
+                v.text("b", "ON = only whitelisted peers survive; unlisted peers get disconnected each poll.", hint_st)
+            }
+            chip(mut v, "st", if s.whitelist_mode { "ON" } else { "OFF" }, c_white(), if s.whitelist_mode { c_red() } else { c_black() }, c_white())
+            if s.whitelist_mode {
+                nbtn(mut v, "toggle_wl", "DISABLE", false, false, .ToggleWhitelist)
+            } else {
+                nbtn(mut v, "toggle_wl", "ENFORCE", false, true, .ToggleWhitelist)
+            }
+        }
+    }
+}
+
+fn draw_port(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    let fst = field_st(mut v)
+    let field_font = ui.Font.sized(13.0, F_MONO_BOLD)
+    v.col("card_port", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[07]", "VNC PORT", "NOW // ${s.cfg.port}", c_black(), c_white())
+        v.row("edit", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("port_input", "5900", s.port_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(field_font), style: fst }, |move text| .SetPortInput { text: move text })
+            v.on_key(.Enter, ui.Mods {}, .ApplyPort)
+            nbtn(mut v, "apply_port", "APPLY + RESTART", false, true, .ApplyPort)
+        }
+        v.text("hint", "Range 1024-65535. Rewrites -rfbport in the ${if s.cfg.system { "system" } else { "user" }} unit and restarts x11vnc (drops live clients).", hint_st)
+    }
+}
+
+fn draw_password(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    let fst = field_st(mut v)
+    let field_font = ui.Font.sized(13.0, F_MONO)
+    v.col("card_pass", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[08]", "VNC PASSWORD", "6-8 CHARS", c_black(), c_white())
+        v.row("edit", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("pass_input", "New password", s.pass_input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, font: .Some(field_font), style: fst }, |move text| .SetPassInput { text: move text })
+            v.on_key(.Enter, ui.Mods {}, .ApplyPassword)
+            nbtn(mut v, "apply_pass", "ROTATE", true, false, .ApplyPassword)
+        }
+        v.text("hint", "Runs x11vnc -storepasswd then restarts the service. Field is plain text and clears on success.", hint_st)
+    }
+}
+
+fn draw_service(s: State, mut v: ui.View<Msg>) {
+    let card = card_st(mut v)
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(10.5, F_UI), color: .Some(c_dim()) })
+    v.col("card_service", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card }) { mut v =>
+        section_head(mut v, "[09]", "SERVICE", "x11vnc // ${s.service}", if s.service == "active" { c_black() } else { c_white() }, if s.service == "active" { c_white() } else { c_red() })
+        v.row("svc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("hint", "Restart drops every live client. Unit: ${if s.cfg.system { "/etc/systemd/system/x11vnc.service (system)" } else { "~/.config/systemd/user/x11vnc.service (user)" }}", hint_st)
+            v.space()
+            nbtn(mut v, "restart", "RESTART", false, false, .RestartService)
+        }
+    }
+}
+
+fn draw_footer(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style {
+        bg: .Some(c_black())
+        border_w: 3.0
+        border: .Some(c_white())
+        corners: .Sharp
+        radius: 0.0
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let foot_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO), color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.72)) })
+    let accent_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO_BOLD), color: .Some(c_red()) })
+    let right_st = v.style(ui.Style { font: ui.Font.sized(10.0, F_MONO_BOLD), color: .Some(c_white()) })
+    v.row("footer", ui.Box { style: bar, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.text("left", "CLOTVNC // DARK SENTINEL", accent_st)
+        v.text("mid", ":: BLACK / RED / WHITE :: FILES ~/.config/clotvnc/{blocked,whitelist,events.log,ui.conf} ::", foot_st)
+        v.space()
+        v.text("right", if s.deny { "STATE // LOCKDOWN" } else { "STATE // OPEN" }, right_st)
+    }
+}
+
+fn draw(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style {
+        bg: .Some(c_bg())
+        pad: ui.Insets.all(16.0)
+    })
+    let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 10.0 } })
+    v.col("root", ui.Box { h: .Fill, w: .Fill, gap: 14.0, style: root }) { mut v =>
+        draw_header(s, mut v)
+        draw_tabs(s, mut v)
+        if s.notice.len() > 0u64 {
+            draw_notice(s, mut v)
+        }
+        if s.tab == 0u64 {
+            v.scroll("body_mon", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("mon_inner", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: scroll_pad }) { mut v =>
+                    draw_scope(s, mut v)
+                    draw_active(s, mut v)
+                    draw_recorder(s, mut v)
+                }
+            }
+        } else if s.tab == 1u64 {
+            v.scroll("body_hist", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("hist_inner", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: scroll_pad }) { mut v =>
+                    draw_history(s, mut v)
+                }
+            }
+        } else if s.tab == 2u64 {
+            v.scroll("body_acl", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("acl_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: scroll_pad }) { mut v =>
+                    v.col("acl_left", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                        draw_blocked(s, mut v)
+                        draw_whitelist(s, mut v)
+                    }
+                    v.col("acl_right", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                        draw_access(s, mut v)
+                    }
+                }
+            }
+        } else {
+            v.scroll("body_set", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("set_inner", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: scroll_pad }) { mut v =>
+                    draw_port(s, mut v)
+                    draw_password(s, mut v)
+                    draw_service(s, mut v)
+                }
+            }
+        }
+        draw_footer(s, mut v)
+    }
+}
+
+fn shell(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "ClotVNC // X11VNC Sentinel", 1280.0, 940.0)
+    sh.every("poll", std.time.millis(2000i64), .Poll)
+    sh.on_quit(.Quit)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { ui.WindowHost } {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            // Bundled faces (assets/fonts, installed under ~/.local/share/fonts/clotvnc).
+            r.font(F_BRAND, "Unbounded", 3u8)
+            r.font(F_BRAND_MED, "Unbounded", 1u8)
+            r.font(F_UI, "Chakra Petch", 0u8)
+            r.font(F_MED, "Chakra Petch", 1u8)
+            r.font(F_SEMI, "Chakra Petch", 2u8)
+            r.font(F_BOLD, "Chakra Petch", 3u8)
+            r.font(F_MONO, "JetBrains Mono", 0u8)
+            r.font(F_MONO_BOLD, "JetBrains Mono", 3u8)
+            let st = init_state()
+            let logo = load_logo_bytes()
+            let uploaded = false
+            while r.next(mut st, shell, draw, update) {
+                if !uploaded && logo.len() == 64u64 * 79u64 * 4u64 {
+                    let up = ui.ImageId.none()
+                    let ok = r.with_window(ui.app.MAIN, |mut sh| {
+                        up = sh.upload_image(logo.view_of(), 64u64, 79u64)
+                    })
+                    if ok && !up.is_none() {
+                        st.logo = up
+                        uploaded = true
+                        r.invalidate(ui.app.MAIN)
+                        r.wake_now()
+                    }
+                }
+            }
+            0u8
+        }
+    }
+}

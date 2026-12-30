@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.4.0 or v0.4.0). Empty uses package.blood version."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.27"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+  GIT_AUTHOR_NAME: e3-zi
+  GIT_AUTHOR_EMAIL: e3-zi@users.noreply.github.com
+  GIT_COMMITTER_NAME: e3-zi
+  GIT_COMMITTER_EMAIL: e3-zi@users.noreply.github.com
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            tag="$INPUT_VERSION"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
+          fi
+          tag="${tag#v}"
+          if ! printf '%s' "$tag" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+            echo "::error::invalid release version: '$tag'"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=v$tag" >> "$GITHUB_OUTPUT"
+          echo "Release version: v$tag"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /etc/apt/keyrings/llvm.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 binutils libc6-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            pkg-config unzip
+          clang-19 --version
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --root "$HOME/.blood" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install wgpu-native and appimagetool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/wgpu-prefix/bin" "$HOME/.local/bin"
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu-native.zip
+          unzip -q -o /tmp/wgpu-native.zip -d "$HOME/.local/wgpu-prefix"
+          cat > "$HOME/.local/wgpu-prefix/bin/wgpu-clang" <<'EOF'
+          #!/bin/sh
+          prefix="$HOME/.local/wgpu-prefix"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
+          EOF
+          chmod +x "$HOME/.local/wgpu-prefix/bin/wgpu-clang"
+          echo "BLOOD_CC=$HOME/.local/wgpu-prefix/bin/wgpu-clang" >> "$GITHUB_ENV"
+          echo "WGPU_LIB=$HOME/.local/wgpu-prefix/lib/libwgpu_native.so" >> "$GITHUB_ENV"
+          curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$HOME/.local/bin/appimagetool"
+          chmod +x "$HOME/.local/bin/appimagetool"
+
+      - name: Check and test
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+
+      - name: Build ClotVNC
+        run: |
+          set -euo pipefail
+          blood build clotvnc.main -o ClotVNC
+
+      - name: Build AppImage
+        run: ./packaging/build-appimage.sh
+
+      - name: Prepare release assets
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          asset="ClotVNC-${VERSION}-x86_64.AppImage"
+          cp dist/ClotVNC-x86_64.AppImage "dist/$asset"
+          chmod +x "dist/$asset"
+          (cd dist && sha256sum "$asset" > "$asset.sha256")
+          ls -lh "dist/$asset" "dist/$asset.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClotVNC-${{ steps.version.outputs.version }}-x86_64
+          path: |
+            dist/ClotVNC-${{ steps.version.outputs.version }}-x86_64.AppImage
+            dist/ClotVNC-${{ steps.version.outputs.version }}-x86_64.AppImage.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          asset="ClotVNC-${VERSION}-x86_64.AppImage"
+          notes=$(cat <<EOF
+          ## ClotVNC v${VERSION}
+
+          Portable Linux x86_64 AppImage for monitoring and controlling incoming x11vnc connections.
+
+          - Download: \`${asset}\`
+          - Checksum: \`${asset}.sha256\`
+          - Run: \`chmod +x ${asset} && ./${asset}\`
+
+          Maintained by [@e3-zi](https://github.com/e3-zi).
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$asset" "dist/$asset.sha256" --clobber
+          else
+            gh release create "$TAG" "dist/$asset" "dist/$asset.sha256" \
+              --title "ClotVNC v${VERSION}" \
+              --target "$GITHUB_SHA" \
+              --notes "$notes"
+          fi

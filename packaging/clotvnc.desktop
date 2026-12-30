@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ClotVNC
+GenericName=VNC Access Sentinel
+Comment=Monitor and control incoming x11vnc connections
+Exec=ClotVNC
+Icon=clotvnc
+Terminal=false
+Categories=Network;System;Monitor;
+StartupNotify=true
+StartupWMClass=ClotVNC

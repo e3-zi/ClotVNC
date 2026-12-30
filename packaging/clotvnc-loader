@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# ClotVNC loader: detects the host environment, prepares bundled resources, then launches the app.
+set -u
+
+SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+
+if [ -n "${APPDIR:-}" ] && [ -d "${APPDIR:-}" ]; then
+    ROOT="$APPDIR"
+elif [ -x "$SELF_DIR/usr/bin/ClotVNC" ]; then
+    ROOT="$SELF_DIR"
+elif [ -x "$SELF_DIR/../ClotVNC" ]; then
+    ROOT=$(cd "$SELF_DIR/.." && pwd)
+else
+    ROOT="$SELF_DIR"
+fi
+
+if [ -x "$ROOT/usr/bin/ClotVNC" ]; then
+    BIN="$ROOT/usr/bin/ClotVNC"
+else
+    BIN="$ROOT/ClotVNC"
+fi
+
+if [ -d "$ROOT/usr/share/clotvnc" ]; then
+    ASSETS="$ROOT/usr/share/clotvnc"
+else
+    ASSETS="$ROOT/assets"
+fi
+
+if [ -d "$ASSETS/fonts" ]; then
+    FONTS_SRC="$ASSETS/fonts"
+elif [ -d "$ASSETS/assets/fonts" ]; then
+    FONTS_SRC="$ASSETS/assets/fonts"
+else
+    FONTS_SRC=""
+fi
+
+LIBDIR=""
+if [ -f "$ROOT/usr/lib/libwgpu_native.so" ]; then
+    LIBDIR="$ROOT/usr/lib"
+elif [ -d "$ROOT/lib" ] && [ -f "$ROOT/lib/libwgpu_native.so" ]; then
+    LIBDIR="$ROOT/lib"
+elif [ -d "$HOME/.local/wgpu-prefix/lib" ]; then
+    LIBDIR="$HOME/.local/wgpu-prefix/lib"
+fi
+
+CONFIG_BASE="${XDG_CONFIG_HOME:-$HOME/.config}"
+CONFIG_DIR="$CONFIG_BASE/clotvnc"
+LEGACY_DIR="$CONFIG_BASE/vncont"
+DATA_BASE="${XDG_DATA_HOME:-$HOME/.local/share}"
+FONT_DIR="$DATA_BASE/fonts/clotvnc"
+LOG_FILE="$CONFIG_DIR/loader.log"
+
+NEED_MIGRATE="no"
+if [ ! -d "$CONFIG_DIR" ] && [ -d "$LEGACY_DIR" ]; then NEED_MIGRATE="yes"; fi
+
+mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+: > "$LOG_FILE" 2>/dev/null || true
+
+say() {
+    printf '%s\n' "$*"
+    printf '%s\n' "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+warn() { say "WARN $*"; }
+fail() {
+    say "ERROR $*"
+    printf 'ClotVNC loader: %s\n' "$*" >&2
+    exit 1
+}
+
+say "[clotvnc-loader] ClotVNC startup environment check"
+
+# --- OS / architecture ---
+OS_NAME="unknown"
+if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    OS_NAME=$(. /etc/os-release; printf '%s' "${PRETTY_NAME:-${ID:-unknown}}")
+fi
+ARCH=$(uname -m 2>/dev/null || printf unknown)
+say "[env] os=${OS_NAME} arch=${ARCH} kernel=$(uname -r 2>/dev/null || printf unknown)"
+if [ "$ARCH" != "x86_64" ]; then
+    fail "unsupported architecture ${ARCH}; this ClotVNC build requires x86_64"
+fi
+
+# --- Config migration from old project name ---
+MIGRATED="no"
+if [ "$NEED_MIGRATE" = "yes" ]; then
+    if cp -a "$LEGACY_DIR/." "$CONFIG_DIR/" 2>/dev/null; then
+        MIGRATED="yes"
+        say "[config] migrated legacy state ${LEGACY_DIR} -> ${CONFIG_DIR}"
+    else
+        warn "could not migrate ${LEGACY_DIR}; starting with fresh config"
+    fi
+fi
+say "[config] dir=${CONFIG_DIR} migrated=${MIGRATED}"
+
+# --- Required executable ---
+if [ ! -x "$BIN" ]; then
+    fail "application binary not found: ${BIN}"
+fi
+
+# --- Display / session ---
+SESSION_TYPE="${XDG_SESSION_TYPE:-unknown}"
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    DISPLAY_BACKEND="wayland"
+elif [ -n "${DISPLAY:-}" ]; then
+    DISPLAY_BACKEND="x11"
+else
+    DISPLAY_BACKEND="none"
+fi
+if [ "$DISPLAY_BACKEND" = "none" ]; then
+    fail "no graphical display detected (WAYLAND_DISPLAY and DISPLAY are empty)"
+fi
+say "[display] session=${SESSION_TYPE} backend=${DISPLAY_BACKEND} wayland=${WAYLAND_DISPLAY:-(none)} display=${DISPLAY:-(none)}"
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    try_runtime="/run/user/$(id -u)"
+    if [ -d "$try_runtime" ]; then
+        export XDG_RUNTIME_DIR="$try_runtime"
+        say "[env] XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+    fi
+fi
+
+if [ -z "${XAUTHORITY:-}" ] && [ "$DISPLAY_BACKEND" = "x11" ]; then
+    if [ ! -r "$HOME/.Xauthority" ]; then
+        for candidate in \
+            "/run/user/$(id -u)/gdm/Xauthority" \
+            "/run/user/$(id -u)/gdm/Xauthority-"* \
+            "/run/user/$(id -u)/.mutter-Xwaylandauth."*; do
+            if [ -r "$candidate" ]; then
+                export XAUTHORITY="$candidate"
+                say "[env] XAUTHORITY=${XAUTHORITY} (auto-detected)"
+                break
+            fi
+        done
+    fi
+fi
+
+# --- GPU / Vulkan ---
+VULKAN_LIB="no"
+for p in /usr/lib/x86_64-linux-gnu/libvulkan.so.1 /usr/lib64/libvulkan.so.1 /usr/lib/libvulkan.so.1; do
+    if [ -e "$p" ]; then VULKAN_LIB="yes"; break; fi
+done
+if [ "$VULKAN_LIB" = "no" ] && command -v ldconfig >/dev/null 2>&1; then
+    if ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then VULKAN_LIB="yes"; fi
+fi
+ICD_COUNT=0
+ICD_NAMES=""
+for d in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d; do
+    if [ -d "$d" ]; then
+        for f in "$d"/*.json; do
+            [ -e "$f" ] || continue
+            ICD_COUNT=$((ICD_COUNT + 1))
+            ICD_NAMES="${ICD_NAMES:+$ICD_NAMES, }$(basename "$f" .json)"
+        done
+    fi
+done
+if command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_HINT="nvidia"
+elif [ -d /dev/dri ] && [ -n "$(ls /dev/dri 2>/dev/null)" ]; then
+    GPU_HINT="drm"
+else
+    GPU_HINT="none"
+fi
+say "[gpu] vulkan-lib=${VULKAN_LIB} gpu-device=${GPU_HINT} vulkan-icd=${ICD_COUNT}${ICD_NAMES:+ (${ICD_NAMES})}"
+if [ "$VULKAN_LIB" = "no" ] || [ "$ICD_COUNT" = "0" ]; then
+    warn "Vulkan runtime or ICD not found; install mesa-vulkan-drivers / GPU driver if the window fails to open"
+fi
+
+# --- Bundled wgpu library ---
+if [ -z "$LIBDIR" ] || [ ! -f "$LIBDIR/libwgpu_native.so" ]; then
+    fail "libwgpu_native.so not found (bundle usr/lib or ~/.local/wgpu-prefix/lib)"
+fi
+export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+say "[lib] libwgpu_native=${LIBDIR}/libwgpu_native.so"
+
+# --- Host libraries required by the binary ---
+if command -v ldd >/dev/null 2>&1; then
+    MISSING=$(ldd "$BIN" 2>/dev/null | awk '/not found/{print $1}' | tr '\n' ' ')
+    if [ -n "$MISSING" ]; then
+        fail "missing host libraries: ${MISSING}"
+    fi
+    say "[lib] host-library-check=ok"
+else
+    warn "ldd unavailable; skipping shared library check"
+fi
+
+# --- Fonts: install bundled faces into user font dir ---
+FONT_COPIED=0
+if [ -n "$FONTS_SRC" ]; then
+    if mkdir -p "$FONT_DIR" 2>/dev/null; then
+        for f in "$FONTS_SRC"/*.ttf; do
+            [ -e "$f" ] || continue
+            dest="$FONT_DIR/$(basename "$f")"
+            if ! cmp -s "$f" "$dest" 2>/dev/null; then
+                if cp "$f" "$dest" 2>/dev/null; then FONT_COPIED=$((FONT_COPIED + 1)); fi
+            fi
+        done
+        if [ "$FONT_COPIED" -gt 0 ] && command -v fc-cache >/dev/null 2>&1; then
+            fc-cache -f "$FONT_DIR" >/dev/null 2>&1 || warn "fc-cache failed for ${FONT_DIR}"
+        fi
+        FONT_COUNT=$(find "$FONT_DIR" -maxdepth 1 -name '*.ttf' 2>/dev/null | wc -l | tr -d ' ')
+        say "[fonts] installed=${FONT_COUNT} updated=${FONT_COPIED} dir=${FONT_DIR}"
+    else
+        warn "cannot create font directory ${FONT_DIR}"
+    fi
+else
+    warn "bundled fonts not found; relying on system fonts"
+fi
+
+# --- Logo asset ---
+LOGO_FILE=""
+if [ -f "$ASSETS/logo.rgba" ]; then
+    LOGO_FILE="$ASSETS/logo.rgba"
+elif [ -f "$ASSETS/assets/logo.rgba" ]; then
+    LOGO_FILE="$ASSETS/assets/logo.rgba"
+fi
+if [ -n "$LOGO_FILE" ]; then
+    export CLOTVNC_LOGO="$LOGO_FILE"
+    say "[assets] logo=${LOGO_FILE}"
+else
+    warn "logo.rgba not found; using vector fallback logo"
+fi
+
+# --- x11vnc + system tools ---
+for tool in x11vnc systemctl ss journalctl grep; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        say "[tools] ${tool}=ok"
+    else
+        case "$tool" in
+            x11vnc) warn "x11vnc not found; monitoring works but deny/disconnect/password controls need x11vnc" ;;
+            systemctl) warn "systemctl not found; service status/restart controls will be limited" ;;
+            ss) warn "ss (iproute2) not found; live client list may be empty" ;;
+            journalctl) say "[tools] journalctl=missing" ;;
+            *) warn "${tool} not found" ;;
+        esac
+    fi
+done
+
+# --- VNC service scope/state (user first, then system) ---
+USER_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/x11vnc.service"
+SYS_UNIT=""
+for p in /etc/systemd/system/x11vnc.service /lib/systemd/system/x11vnc.service /usr/lib/systemd/system/x11vnc.service; do
+    if [ -f "$p" ]; then SYS_UNIT="$p"; break; fi
+done
+USER_STATE=""
+SYS_STATE=""
+if command -v systemctl >/dev/null 2>&1; then
+    USER_STATE=$(systemctl --user is-active x11vnc.service 2>/dev/null | head -n 1)
+    SYS_STATE=$(systemctl is-active x11vnc.service 2>/dev/null | head -n 1)
+fi
+if [ "$USER_STATE" = "active" ]; then
+    SVC_SCOPE="user"; SVC_STATE="$USER_STATE"; SVC_UNIT="$USER_UNIT"
+elif [ "$SYS_STATE" = "active" ]; then
+    SVC_SCOPE="system"; SVC_STATE="$SYS_STATE"; SVC_UNIT="$SYS_UNIT"
+elif [ -f "$USER_UNIT" ]; then
+    SVC_SCOPE="user"; SVC_STATE="${USER_STATE:-unknown}"; SVC_UNIT="$USER_UNIT"
+elif [ -n "$SYS_UNIT" ]; then
+    SVC_SCOPE="system"; SVC_STATE="${SYS_STATE:-unknown}"; SVC_UNIT="$SYS_UNIT"
+else
+    SVC_SCOPE="none"; SVC_STATE="${USER_STATE:-unknown}"; SVC_UNIT=""
+fi
+say "[service] scope=${SVC_SCOPE} state=${SVC_STATE} unit=${SVC_UNIT:-not-found}"
+if [ "$SVC_SCOPE" = "none" ]; then
+    warn "no x11vnc.service unit found (checked user and system systemd directories)"
+fi
+
+# --- History source ---
+HIST_SOURCE=""
+for p in /var/log/syslog /var/log/messages; do
+    if [ -r "$p" ]; then HIST_SOURCE="$p"; break; fi
+done
+if [ -z "$HIST_SOURCE" ]; then
+    if command -v journalctl >/dev/null 2>&1; then
+        HIST_SOURCE="journalctl"
+    else
+        HIST_SOURCE="none"
+        warn "no readable syslog/messages and journalctl unavailable; history tab will be empty"
+    fi
+fi
+say "[history] source=${HIST_SOURCE}"
+
+say "[launch] ${BIN} $*"
+exec "$BIN" "$@"

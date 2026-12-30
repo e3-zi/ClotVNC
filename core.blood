@@ -1,0 +1,872 @@
+namespace clotvnc
+
+// Pure parsers, validators and the system probes behind the window.
+
+pub struct CmdOut {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+pub struct Client {
+    pub ip: str
+    pub port: str
+}
+
+pub struct QueryState {
+    pub deny: bool
+    pub viewonly: bool
+    pub client_count: u64
+    pub valid: bool
+}
+
+pub struct ServiceCfg {
+    pub port: str = "5900"
+    pub display: str = ":0"
+    pub auth: str = ""
+    pub rfbauth: str = ""
+    pub port_ok: bool = false
+    pub found: bool = false
+    pub system: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum EventKind { Connect, AuthFailed, Gone }
+
+pub struct LogEvent {
+    pub kind: EventKind
+    pub ip: str
+    pub label: str
+    pub epoch: i64
+}
+
+pub struct Session {
+    pub ip: str
+    pub start_label: str
+    pub end_label: str
+    pub start_epoch: i64
+    pub end_epoch: i64
+    pub auth_failed: bool
+    pub open: bool
+}
+
+pub struct ProbeResult {
+    pub service: str
+    pub query: QueryState
+    pub clients: Vec<Client>
+    pub sessions: Vec<Session>
+    pub cfg: ServiceCfg
+    pub history_source: str
+}
+
+pub struct Rec {
+    pub time_label: str
+    pub kind: str
+    pub ip: str
+    pub detail: str
+    pub sig: str
+}
+
+pub const M_CONNECT: str = "Got connection from client "
+pub const M_AUTHFAIL: str = "authentication failed from "
+pub const M_CLIENT: str = "Client "
+pub const M_TS: str = "]: "
+
+pub fn run_cmd(move argv: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ns
+    let res = std.sys.Process.run_status(cmd) catch {
+        _ => return CmdOut { ok: false, stdout: "", stderr: "could not start command" }
+    }
+    CmdOut { ok: res.status is std.sys.Exit.Code { code: 0u8 }, stdout: res.stdout, stderr: res.stderr }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    env_or("HOME", "/")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/clotvnc")
+}
+
+pub fn user_service_file_path() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/systemd/user/x11vnc.service")
+}
+
+pub fn system_service_file_path() -> str needs { std.sys.Fs } {
+    let paths = ["/etc/systemd/system/x11vnc.service", "/lib/systemd/system/x11vnc.service", "/usr/lib/systemd/system/x11vnc.service"]
+    for p in paths {
+        let ok = std.sys.Fs.exists(p.clone()) catch {
+            _ => false
+        }
+        if ok { return p.clone() }
+    }
+    "/etc/systemd/system/x11vnc.service".clone()
+}
+
+pub fn service_file_path(system: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    if system { system_service_file_path() } else { user_service_file_path() }
+}
+
+pub fn ui_conf_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "ui.conf")
+}
+
+pub fn load_tab() -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text(ui_conf_path()) catch {
+        _ => ""
+    }
+    let v = std.num.parse_u64(text.trim()) catch {
+        _ => 0u64
+    }
+    if v > 3u64 { 0u64 } else { v }
+}
+
+pub fn save_tab(tab: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(config_dir())?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = made
+    let body = "${tab}\n"
+    try {
+        std.sys.write_text(ui_conf_path(), body)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn logo_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("CLOTVNC_LOGO") {
+        .Some(v) => v,
+        .None => "assets/logo.rgba".clone(),
+    }
+}
+
+pub fn load_logo_bytes() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    let empty: Vec<u8> = []
+    std.sys.Fs.read(logo_path()) catch {
+        _ => empty
+    }
+}
+
+pub fn blocked_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "blocked.txt")
+}
+
+pub fn whitelist_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "whitelist.txt")
+}
+
+pub fn whitelist_mode_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "whitelist_mode.txt")
+}
+
+pub fn recorder_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "events.log")
+}
+
+pub fn x11vnc_run(cfg: ServiceCfg, extra: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    argv.push("x11vnc".clone())
+    if cfg.display.len() > 0u64 {
+        argv.push("-display".clone())
+        argv.push(cfg.display.clone())
+    }
+    if cfg.auth.len() > 0u64 {
+        argv.push("-auth".clone())
+        argv.push(cfg.auth.clone())
+    }
+    for e in extra {
+        argv.push(e.clone())
+    }
+    run_cmd(move argv, timeout_ns)
+}
+
+pub fn systemctl_run(system: bool, extra: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    argv.push("systemctl".clone())
+    if !system { argv.push("--user".clone()) }
+    for e in extra { argv.push(e.clone()) }
+    run_cmd(move argv, timeout_ns)
+}
+
+pub fn svc_restart(system: bool) -> CmdOut needs { std.sys.Process } {
+    systemctl_run(system, ["restart".clone(), "x11vnc.service".clone()], 5_000_000_000u64)
+}
+
+pub fn svc_apply_port(new_port: str, system: bool) -> CmdOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let path = service_file_path(system)
+    let text = std.sys.Fs.read_text(path.clone()) catch {
+        _ => return CmdOut { ok: false, stdout: "", stderr: "cannot read service file" }
+    }
+    let updated = match set_port_in_service(text, new_port) {
+        .Some(u) => u,
+        .None => return CmdOut { ok: false, stdout: "", stderr: "no -rfbport option in service file" },
+    }
+    let wrote: bool = try {
+        std.sys.write_text(path, updated)?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        return CmdOut { ok: false, stdout: "", stderr: "cannot write service file" }
+    }
+    let reload = systemctl_run(system, ["daemon-reload".clone()], 3_000_000_000u64)
+    if !reload.ok {
+        let msg = if reload.stderr.trim().len() > 0u64 { reload.stderr.trim().clone() } else { "daemon-reload failed".clone() }
+        return CmdOut { ok: false, stdout: "", stderr: msg }
+    }
+    systemctl_run(system, ["restart".clone(), "x11vnc.service".clone()], 5_000_000_000u64)
+}
+
+pub fn svc_set_password(pass: str, rfbauth: str, system: bool) -> CmdOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let path = if rfbauth.len() > 0u64 { rfbauth.clone() } else { std.path.join(home_dir(), ".vnc/passwd") }
+    let sp = run_cmd(["x11vnc", "-storepasswd", pass.clone(), path], 3_000_000_000u64)
+    if !sp.ok {
+        let msg = if sp.stderr.trim().len() > 0u64 { sp.stderr.trim().clone() } else { sp.stdout.trim().clone() }
+        let msg = if msg.len() > 0u64 { msg } else { "x11vnc -storepasswd failed".clone() }
+        return CmdOut { ok: false, stdout: "", stderr: msg }
+    }
+    systemctl_run(system, ["restart".clone(), "x11vnc.service".clone()], 5_000_000_000u64)
+}
+
+pub fn read_history() -> (str, str) needs { std.sys.Process } {
+    let targets = ["/var/log/syslog", "/var/log/messages"]
+    for path in targets {
+        let probe = run_cmd(["test".clone(), "-r".clone(), path.clone()], 500_000_000u64)
+        if probe.ok {
+            let sh = "grep -a -E 'Got connection from client|authentication failed from|Client .* gone' ${path} | tail -n 300"
+            let out = run_cmd(["sh".clone(), "-c".clone(), sh], 3_000_000_000u64)
+            return (path.clone(), out.stdout)
+        }
+    }
+    let jsh = "journalctl --no-pager -n 500 2>/dev/null | grep -a -E 'Got connection from client|authentication failed from|Client .* gone' | tail -n 300"
+    let jout = run_cmd(["sh".clone(), "-c".clone(), jsh], 4_000_000_000u64)
+    ("journalctl".clone(), jout.stdout)
+}
+
+pub fn load_ip_list(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => ""
+    }
+    parse_blocked(text)
+}
+
+pub fn save_ip_list(path: str, list: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = made
+    let text = format_blocked(list)
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn load_blocked() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    load_ip_list(blocked_path())
+}
+
+pub fn save_blocked(list: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    save_ip_list(blocked_path(), list)
+}
+
+pub fn load_whitelist() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    load_ip_list(whitelist_path())
+}
+
+pub fn save_whitelist(list: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    save_ip_list(whitelist_path(), list)
+}
+
+pub fn load_whitelist_mode() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text(whitelist_mode_path()) catch {
+        _ => ""
+    }
+    text.trim() == "1"
+}
+
+pub fn save_whitelist_mode(on: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = made
+    let body = if on { "1".clone() } else { "0".clone() }
+    try {
+        std.sys.write_text(whitelist_mode_path(), body)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn parse_recorder(text: str) -> Vec<Rec> {
+    let out: Vec<Rec> = []
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let cols = std.text.split(line, "	")
+        if cols.len() < 5u64 { continue }
+        out.push(Rec {
+            time_label: cols[0].clone()
+            kind: cols[1].clone()
+            ip: cols[2].clone()
+            detail: cols[3].clone()
+            sig: cols[4].clone()
+        })
+    }
+    out
+}
+
+pub fn format_recorder(list: Vec<Rec>) -> str {
+    let lines: Vec<str> = []
+    for r in list {
+        lines.push("${r.time_label}	${r.kind}	${r.ip}	${r.detail}	${r.sig}")
+    }
+    if lines.len() == 0u64 { return "".clone() }
+    "${std.text.join(lines, "
+")}
+"
+}
+
+pub fn load_recorder() -> Vec<Rec> needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text(recorder_path()) catch {
+        _ => ""
+    }
+    parse_recorder(text)
+}
+
+pub fn save_recorder(list: Vec<Rec>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = made
+    let text = format_recorder(list)
+    try {
+        std.sys.write_text(recorder_path(), text)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn probe_all(blocked: Vec<str>, allowed: Vec<str>, wl_mode: bool) -> ProbeResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let runtime = env_or("XDG_RUNTIME_DIR", "/run/user/1000")
+    let user_text = std.sys.Fs.read_text(user_service_file_path()) catch {
+        _ => ""
+    }
+    let sys_text = std.sys.Fs.read_text(system_service_file_path()) catch {
+        _ => ""
+    }
+    let user_has = user_text.trim().len() > 0u64
+    let sys_has = sys_text.trim().len() > 0u64
+    let user_act = run_cmd(["systemctl", "--user", "is-active", "x11vnc.service"], 2_000_000_000u64)
+    let sys_act = systemctl_run(true, ["is-active".clone(), "x11vnc.service".clone()], 2_000_000_000u64)
+    let user_state = user_act.stdout.trim().clone()
+    let sys_state = sys_act.stdout.trim().clone()
+    let use_system = if user_state == "active" { false } else if sys_state == "active" { true } else if user_has { false } else if sys_has { true } else { false }
+    let svc_text = if use_system { sys_text } else { user_text }
+    let raw_cfg = parse_service(svc_text, home, runtime)
+    let cfg = ServiceCfg {
+        port: raw_cfg.port
+        display: raw_cfg.display
+        auth: raw_cfg.auth
+        rfbauth: raw_cfg.rfbauth
+        port_ok: raw_cfg.port_ok
+        found: raw_cfg.found
+        system: use_system
+    }
+    let service = if use_system {
+        if sys_state.len() > 0u64 { sys_state } else { "unknown".clone() }
+    } else if user_state.len() > 0u64 {
+        user_state
+    } else if sys_state.len() > 0u64 {
+        sys_state
+    } else {
+        "unknown".clone()
+    }
+
+    let qout = x11vnc_run(cfg, ["-Q".clone(), "deny,viewonly,client_count".clone()], 1_500_000_000u64)
+    let query = parse_query(qout.stdout)
+
+    let ss_arg = "sport = :${cfg.port}"
+    let sout = run_cmd(["ss", "-Htn", ss_arg], 1_500_000_000u64)
+    let clients = parse_ss_clients(sout.stdout)
+
+    // Enforce blacklist (always) and whitelist mode (only listed peers may stay).
+    for c in clients {
+        let is_blocked_now = blocked.contains(c.ip.clone())
+        let denied_by_wl = wl_mode && !allowed.contains(c.ip.clone())
+        if is_blocked_now || denied_by_wl {
+            let _ = x11vnc_run(cfg, ["-R".clone(), "disconnect:${c.ip}".clone()], 1_500_000_000u64)
+        }
+    }
+
+    let (history_source, history_text) = read_history()
+    let events = parse_log(history_text)
+    let sessions = aggregate_sessions(events)
+
+    ProbeResult { service, query, clients, sessions, cfg, history_source }
+}
+
+pub fn parse_query(out: str) -> QueryState {
+    let q = QueryState { deny: false, viewonly: false, client_count: 0u64, valid: false }
+    let text = out.trim()
+    for part in std.text.split(text, ",") {
+        let p = part.trim()
+        if p.starts_with("ans=deny:") {
+            q.deny = p.ends_with(":1")
+            q.valid = true
+        } else if p.starts_with("ans=viewonly:") {
+            q.viewonly = p.ends_with(":1")
+            q.valid = true
+        } else if p.starts_with("aro=client_count:") {
+            let v = p["aro=client_count:".len()..].trim()
+            q.client_count = std.num.parse_u64(v) catch {
+                _ => 0u64
+            }
+            q.valid = true
+        }
+    }
+    q
+}
+
+pub fn normalize_ip(ip: str) -> str {
+    let s = ip.trim().clone()
+    if s.len() >= 2u64 && s.starts_with("[") && s.ends_with("]") {
+        s = s[1u64..s.len() - 1u64].clone()
+    }
+    if s.starts_with("::ffff:") {
+        s = s[7u64..].clone()
+    }
+    if s.starts_with("::FFFF:") {
+        s = s[7u64..].clone()
+    }
+    s
+}
+
+pub fn split_host_port(addr: str) -> (str, str) {
+    let at = std.text.rfind(addr, ":") catch {
+        _ => return ("", "")
+    }
+    let host = normalize_ip(addr[0u64..at].clone())
+    let port = addr[at + 1u64..].clone()
+    (host, port)
+}
+
+pub fn parse_ss_clients(out: str) -> Vec<Client> {
+    let list: Vec<Client> = []
+    for raw in std.text.lines(out) {
+        let l = raw.trim()
+        if l.len() == 0u64 { continue }
+        let cols = std.text.split_whitespace(l)
+        if cols.len() < 5u64 { continue }
+        let state = cols[0]
+        if !(state == "ESTAB" || state == "SYN-RECV") { continue }
+        let (ip, port) = split_host_port(cols[4])
+        if ip.len() == 0u64 { continue }
+        list.push(Client { ip, port })
+    }
+    list
+}
+
+pub fn parse_port(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 || t.len() > 5u64 { return .None }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let n = std.num.parse_u64(t) catch {
+        _ => return .None
+    }
+    if n < 1024u64 || n > 65535u64 { return .None }
+    .Some(n)
+}
+
+pub fn validate_password(p: str) -> str {
+    if p.len() < 6u64 { return "Password must be at least 6 characters".clone() }
+    if p.len() > 8u64 { return "VNC passwords use at most 8 characters".clone() }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b < 33u8 || b > 126u8 { return "Use printable ASCII characters without spaces".clone() }
+    }
+    ""
+}
+
+pub fn is_ipv4(s: str) -> bool {
+    let parts = std.text.split(s, ".")
+    if parts.len() != 4u64 { return false }
+    for part in parts {
+        if part.len() == 0u64 || part.len() > 3u64 { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 48u8 || b > 57u8 { return false }
+        }
+        let n = std.num.parse_u64(part) catch {
+            _ => return false
+        }
+        if n > 255u64 { return false }
+    }
+    true
+}
+
+pub fn is_ipv6(s: str) -> bool {
+    if s.len() < 3u64 || !s.contains(":") { return false }
+    let colons: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let hex: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if b == 58u8 {
+            colons += 1u64
+        } else if !(hex || b == 46u8) {
+            return false
+        }
+    }
+    colons >= 2u64
+}
+
+pub fn is_ip(s: str) -> bool {
+    is_ipv4(s) || is_ipv6(s)
+}
+
+pub fn parse_blocked(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let line = raw.trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let ip = normalize_ip(line)
+        if ip.len() == 0u64 { continue }
+        if !out.contains(ip.clone()) { out.push(ip) }
+    }
+    out
+}
+
+pub fn format_blocked(list: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for ip in list {
+        lines.push(ip.clone())
+    }
+    if lines.len() == 0u64 { return "".clone() }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn expand_specifiers(s: str, home: str, runtime: str) -> str {
+    s.replace("%h", home).replace("%t", runtime)
+}
+
+pub fn exec_start_tokens(text: str) -> Vec<str> {
+    for raw_line in std.text.lines(text) {
+        let line = raw_line.trim()
+        if line.starts_with("ExecStart=") {
+            return std.text.split_whitespace(line[10u64..].trim())
+        }
+    }
+    []
+}
+
+pub fn find_flag(tokens: Vec<str>, flag: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < tokens.len() {
+        if tokens[i] == flag { return tokens[i + 1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn parse_service(text: str, home: str, runtime: str) -> ServiceCfg {
+    let toks = exec_start_tokens(text)
+    let cfg = ServiceCfg {}
+    if toks.len() == 0u64 { return cfg }
+    cfg.found = true
+    let display = find_flag(toks, "-display")
+    if display.len() > 0u64 { cfg.display = display }
+    let auth = find_flag(toks, "-auth")
+    if auth.len() > 0u64 { cfg.auth = expand_specifiers(auth, home, runtime) }
+    let rfb = find_flag(toks, "-rfbauth")
+    if rfb.len() > 0u64 { cfg.rfbauth = expand_specifiers(rfb, home, runtime) }
+    let port = find_flag(toks, "-rfbport")
+    if port.len() > 0u64 {
+        cfg.port = port
+        cfg.port_ok = parse_port(cfg.port) is .Some(_)
+    }
+    cfg
+}
+
+pub fn set_port_in_service(text: str, new_port: str) -> Option<str> {
+    let out: Vec<str> = []
+    let changed = false
+    for raw_line in std.text.lines(text) {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("ExecStart=") && !changed {
+            let toks = std.text.split_whitespace(trimmed[10u64..].trim())
+            let rebuilt: Vec<str> = []
+            let i: u64 = 0u64
+            let replaced = false
+            while i < toks.len() {
+                if toks[i] == "-rfbport" && i + 1u64 < toks.len() {
+                    rebuilt.push("-rfbport".clone())
+                    rebuilt.push(new_port.clone())
+                    i += 2u64
+                    replaced = true
+                } else {
+                    rebuilt.push(toks[i].clone())
+                    i += 1u64
+                }
+            }
+            if replaced {
+                out.push("ExecStart=${std.text.join(rebuilt, " ")}")
+                changed = true
+                continue
+            }
+        }
+        out.push(raw_line.clone())
+    }
+    if !changed { return .None }
+    .Some("${std.text.join(out, "\n")}\n")
+}
+
+pub fn first_word(s: str) -> str {
+    let t = s.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            return t[0u64..i].clone()
+        }
+    }
+    t.clone()
+}
+
+pub fn digits_at(s: str, at: u64, n: u64) -> i64 {
+    if at + n > s.len() { return -1i64 }
+    let v: i64 = 0i64
+    for i in at..at + n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return -1i64 }
+        v = v * 10i64 + (b - 48u8).to_i64()
+    }
+    v
+}
+
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2i64 { y - 1i64 } else { y }
+    let era = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe = yy - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn parse_log_time(line: str) -> (str, i64) {
+    let at = std.text.find(line, M_TS) catch {
+        _ => return ("", 0i64)
+    }
+    let start = at + M_TS.len()
+    if start + 19u64 > line.len() { return ("", 0i64) }
+    let ts = line[start..start + 19u64].clone()
+    let d = digits_at(ts, 0u64, 2u64)
+    let mo = digits_at(ts, 3u64, 2u64)
+    let y = digits_at(ts, 6u64, 4u64)
+    let h = digits_at(ts, 11u64, 2u64)
+    let mi = digits_at(ts, 14u64, 2u64)
+    let se = digits_at(ts, 17u64, 2u64)
+    if d < 1i64 || d > 31i64 || mo < 1i64 || mo > 12i64 || y < 2000i64
+        || h < 0i64 || h > 23i64 || mi < 0i64 || mi > 59i64 || se < 0i64 || se > 59i64 {
+        return ("", 0i64)
+    }
+    let label = "${ts[0u64..5u64].clone()} ${ts[11u64..19u64].clone()}"
+    let epoch = days_from_civil(y, mo, d) * 86400i64 + h * 3600i64 + mi * 60i64 + se
+    (label, epoch)
+}
+
+pub fn parse_event(line: str) -> Option<LogEvent> {
+    let (kind, raw_ip) = if std.text.contains(line, M_CONNECT) {
+        let at = std.text.find(line, M_CONNECT) catch {
+            _ => return .None
+        }
+        (EventKind.Connect, first_word(line[at + M_CONNECT.len()..]))
+    } else if std.text.contains(line, M_AUTHFAIL) {
+        let at = std.text.find(line, M_AUTHFAIL) catch {
+            _ => return .None
+        }
+        (EventKind.AuthFailed, first_word(line[at + M_AUTHFAIL.len()..]))
+    } else if std.text.contains(line, M_CLIENT) && line.trim_end().ends_with(" gone") {
+        let at = std.text.find(line, M_CLIENT) catch {
+            _ => return .None
+        }
+        let rest = line[at + M_CLIENT.len()..].trim()
+        if rest.len() <= 5u64 { return .None }
+        let ip = rest[0u64..rest.len() - 5u64].trim()
+        (EventKind.Gone, ip.clone())
+    } else {
+        return .None
+    }
+    let ip = normalize_ip(raw_ip)
+    if ip.len() == 0u64 { return .None }
+    let (label, epoch) = parse_log_time(line)
+    .Some(LogEvent { kind, ip, label, epoch })
+}
+
+pub fn parse_log(text: str) -> Vec<LogEvent> {
+    let out: Vec<LogEvent> = []
+    for raw in std.text.lines(text) {
+        match parse_event(raw) {
+            .Some(ev) => out.push(ev),
+            .None => ()
+        }
+    }
+    out
+}
+
+pub fn aggregate_sessions(events: Vec<LogEvent>) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for ev in events {
+        match ev.kind {
+            .Connect => {
+                let found = false
+                let i: u64 = 0u64
+                while i < out.len() {
+                    if out[i].open && out[i].ip == ev.ip { found = true }
+                    i += 1u64
+                }
+                if !found {
+                    out.push(Session {
+                        ip: ev.ip.clone()
+                        start_label: ev.label.clone()
+                        end_label: ""
+                        start_epoch: ev.epoch
+                        end_epoch: 0i64
+                        auth_failed: false
+                        open: true
+                    })
+                }
+            }
+            .AuthFailed => {
+                let found = false
+                let i: u64 = out.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if out[i].open && out[i].ip == ev.ip {
+                        out[i].auth_failed = true
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    out.push(Session {
+                        ip: ev.ip.clone()
+                        start_label: ev.label.clone()
+                        end_label: ev.label.clone()
+                        start_epoch: ev.epoch
+                        end_epoch: ev.epoch
+                        auth_failed: true
+                        open: false
+                    })
+                }
+            }
+            .Gone => {
+                let i: u64 = out.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if out[i].open && out[i].ip == ev.ip {
+                        out[i].open = false
+                        out[i].end_label = ev.label.clone()
+                        out[i].end_epoch = ev.epoch
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn format_duration(sec: i64) -> str {
+    if sec < 0i64 { return "0s".clone() }
+    if sec < 60i64 { return "${sec}s" }
+    if sec < 3600i64 { return "${sec / 60i64}m ${sec % 60i64}s" }
+    let h = sec / 3600i64
+    let m = (sec % 3600i64) / 60i64
+    "${h}h ${m}m"
+}
+
+pub fn session_status_text(sess: Session) -> str {
+    if sess.auth_failed { return "authentication failed".clone() }
+    if sess.open { return "still connected".clone() }
+    "lasted ${format_duration(sess.end_epoch - sess.start_epoch)}"
+}
+
+pub fn is_client_active(clients: Vec<Client>, ip: str) -> bool {
+    for c in clients {
+        if c.ip == ip { return true }
+    }
+    false
+}
+
+pub fn is_blocked(blocked: Vec<str>, ip: str) -> bool {
+    for b in blocked {
+        if b == ip { return true }
+    }
+    false
+}
+
+pub fn remove_blocked(list: Vec<str>, ip: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for b in list {
+        if b != ip { kept.push(b.clone()) }
+    }
+    kept
+}
+
+pub fn is_allowed(allowed: Vec<str>, ip: str) -> bool {
+    for a in allowed {
+        if a == ip { return true }
+    }
+    false
+}
+
+pub fn remove_allowed(list: Vec<str>, ip: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for a in list {
+        if a != ip { kept.push(a.clone()) }
+    }
+    kept
+}
+
+pub fn recorder_has_sig(list: Vec<Rec>, sig: str) -> bool {
+    for r in list {
+        if r.sig == sig { return true }
+    }
+    false
+}
