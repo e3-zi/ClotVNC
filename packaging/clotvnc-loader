@@ -176,9 +176,14 @@ say "[lib] libwgpu_native=${LIBDIR}/libwgpu_native.so"
 
 # --- Host libraries required by the binary ---
 if command -v ldd >/dev/null 2>&1; then
-    MISSING=$(ldd "$BIN" 2>/dev/null | awk '/not found/{print $1}' | tr '\n' ' ')
+    LDD_OUT=$(ldd "$BIN" 2>&1 || true)
+    MISSING=$(printf '%s\n' "$LDD_OUT" | awk '/=> not found/{print $1}' | tr '\n' ' ')
     if [ -n "$MISSING" ]; then
         fail "missing host libraries: ${MISSING}"
+    fi
+    if printf '%s\n' "$LDD_OUT" | grep -q 'not found'; then
+        HOST_ERR=$(printf '%s\n' "$LDD_OUT" | grep -m1 'not found' | sed 's/^[^:]*: //')
+        fail "host library/glibc mismatch: ${HOST_ERR}"
     fi
     say "[lib] host-library-check=ok"
 else

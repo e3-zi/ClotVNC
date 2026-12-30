@@ -16,8 +16,8 @@
 نام فایل خروجی نسخه‌دار: `ClotVNC-<version>-x86_64.AppImage` (همراه با `ClotVNC-<version>-x86_64.AppImage.sha256`)
 
 ```bash
-chmod +x ClotVNC-0.4.0-x86_64.AppImage
-./ClotVNC-0.4.0-x86_64.AppImage
+chmod +x ClotVNC-0.4.1-x86_64.AppImage
+./ClotVNC-0.4.1-x86_64.AppImage
 ```
 
 ## قابلیت‌ها
@@ -70,7 +70,7 @@ blood build clotvnc.main -o ClotVNC
 
 ## انتشار خودکار (GitHub Actions)
 
-ورک‌فلو `.github/workflows/release.yml` روی رباط `ubuntu-24.04` این مراحل را انجام می‌دهد:
+ورک‌فلو `.github/workflows/release.yml` روی رباط `ubuntu-22.04` (سازگار با glibc 2.35) این مراحل را انجام می‌دهد:
 
 - نصب `clang-19`، `lld-19` و کتابخانه‌های توسعه‌ی Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig/DBus
 - نصب کامپایلر Blood نسخه‌ی `0.0.27` و `wgpu-native` نسخه‌ی `v29.0.1.1`
@@ -81,8 +81,8 @@ blood build clotvnc.main -o ClotVNC
 
 1. با push تگ نسخه (نسخه از نام تگ گرفته می‌شود):
    ```bash
-   git tag v0.4.0
-   git push origin v0.4.0
+   git tag v0.4.1
+   git push origin v0.4.1
    ```
 2. دستی از تب **Actions → Release → Run workflow** (ورودی `version` اختیاری است؛ خالی باشد از `version` فایل `package.blood` استفاده می‌شود).
 
